@@ -1,0 +1,8 @@
+services:
+  erp:
+    build: ./mock_erp
+    ports:
+      - "127.0.0.1:8069:8069"
+    environment:
+      ERP_TOKEN: dev-token
+      ERP_ACTION_LOG: /tmp/actions.log

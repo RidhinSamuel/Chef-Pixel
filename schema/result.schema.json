@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "One line of results.jsonl (one per email)",
+  "type": "object",
+  "required": [
+    "id",
+    "client",
+    "decision",
+    "doc_type",
+    "reason"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "description": "email file name without .eml, e.g. P007"
+    },
+    "client": {
+      "enum": [
+        "nord",
+        "sud",
+        "ouest"
+      ]
+    },
+    "decision": {
+      "enum": [
+        "draft",
+        "review",
+        "reject"
+      ]
+    },
+    "doc_type": {
+      "enum": [
+        "invoice",
+        "credit_note",
+        "other"
+      ]
+    },
+    "vendor_id": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "ERP vendor id of the sender, null if the vendor is unknown"
+    },
+    "invoice_number": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "invoice_date": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+    },
+    "due_date": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+    },
+    "currency": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "EUR, USD"
+    },
+    "untaxed": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^-?\\d+\\.\\d{2}$"
+    },
+    "tax": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^-?\\d+\\.\\d{2}$"
+    },
+    "total": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^-?\\d+\\.\\d{2}$"
+    },
+    "po": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "bill_id": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "ERP id of the draft you created, when decision is draft"
+    },
+    "confidence": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0,
+      "maximum": 1
+    },
+    "reason": {
+      "type": "string",
+      "description": "one or two sentences a finance clerk can act on"
+    }
+  }
+}
