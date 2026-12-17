@@ -1,6 +1,6 @@
 # T13 Policy engine
 
-Status: todo
+Status: done (pending review)
 Depends on: T05, T09, T10, T11, T12
 
 ## Goal
@@ -40,3 +40,9 @@ reads; no model calls.
 ## Acceptance
 - Unit tests for every rule and every extra-safety case with hand-built inputs.
 - On the 20 samples, all decisions equal `expected.jsonl`.
+
+## Notes (phase 3 developer)
+- `decide(..., resolution=None)`; `Decision.po_products` added (PO product names for the draft lines).
+- Duplicates: all bills of the vendor read once, numbers compared without spaces/case; `seen_in_run` is
+  filled by the runner. `how in (name, fuzzy)`, conflict or lookalike -> review. Unknown company folder -> review.
+- OCR'd documents: product names compared with `!|1il`/`0o`/`5s` folded (P002 `33c!`).

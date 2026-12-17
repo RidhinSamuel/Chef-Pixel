@@ -28,7 +28,7 @@ def test_answered_but_unreadable_200_is_charged_its_worst_case(answer):
     # The relay forwarded and the provider billed the call; the answer cannot be read, so no usage
     # is known. Every other "sent, usage unknown" path charges the reservation; this one charges 0.
     c, b = _client(lambda r: httpx.Response(200, content=answer, headers={"content-type": "application/json"}))
-    assert c.cloud_json("fast", "Extract.", "Facture F1", SCHEMA, max_tokens=1000) is None
+    assert c.cloud_json("fast", "Extract.", "Facture F1", SCHEMA, max_tokens=1000, known_pii=set()) is None
     snap = b.snapshot()
     assert snap["reserved"] == 0
     assert snap["spent"] >= 5.0, snap  # 1000 output tokens at Haiku prices alone are 5 units

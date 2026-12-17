@@ -1,6 +1,6 @@
 # T10 Attack, injection and bank-change detection
 
-Status: todo
+Status: done (pending review)
 Depends on: T03, T04, T06, T08, T11
 
 ## Goal
@@ -52,3 +52,13 @@ such benign phrases.
   metadata) must go through `agent.normalize.strip_invisible()` before keyword checks.
 - `html_hidden_text` may hold over-matched text (CSS rules applied on their last compound when the
   precise check budget runs out), and text of HTML beyond the 4 M character analysis cap.
+
+## Notes (phase 3 developer)
+- `assess(email, docs, extracted, vendor_id, erp, client=None, use_model=True)`. Strong rules on every
+  source; soft rule (instruction verb + processing object) only on hidden text, sentence-like metadata, or
+  visible text when invisible characters were found. Hidden text presence alone never flags.
+- IBANs from every source are checked for a known vendor; `None` from the ERP -> `review_reasons`
+  (new `SecuritySignals` field) -> review.
+- Local classifier and cloud `instructions_seen`: count only with a literal quote (>= 12 chars, contains a
+  control word, not in the benign list). Benign list: `security.BENIGN_PHRASES` (38 phrases, tested).
+- Vendor `notes` from the ERP are never read.

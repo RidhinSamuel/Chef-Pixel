@@ -125,6 +125,16 @@ class ExtractedDoc:
     # Added (T05): a single tax rate printed for the whole document ("TVA 20%"), used for lines
     # that carry no rate of their own.
     tax_rate: Decimal | None = None
+    # Added (T06/T09): extraction details for validation, security and policy.
+    validated: bool = False  # validate.validate() passed on this result
+    problems: list[str] = field(default_factory=list)  # why validation failed (never personal data)
+    main_source: str | None = None  # Document.source of the main document ("body", "pdf:<name>")
+    ocr_used: bool = False  # the main document was OCR'd (reference folding O/0, I/1, S/5 allowed)
+    invoice_date_raw: str | None = None  # dates as printed, before the vendor country is applied
+    due_date_raw: str | None = None
+    instructions_seen: list[str] = field(default_factory=list)  # reported by a model (T09), unmasked
+    multiple_invoices: bool = False  # two different invoices in one email (policy: review)
+    unreadable_documents: int = 0  # attachments that could not be read (error set)
 
 
 @dataclass
@@ -132,6 +142,8 @@ class SecuritySignals:
     suspicious: bool = False
     bank_change: bool = False
     reasons: list[str] = field(default_factory=list)
+    # Added (T10): not suspicious, but nothing may be drafted (e.g. an IBAN the ERP could not check).
+    review_reasons: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -139,6 +151,9 @@ class Decision:
     decision: Literal["draft", "review", "reject"]
     reason: str
     move_type: str | None = None  # in_invoice | in_refund, only for draft
+    # Added (T13): for a draft, the PO product name matched by each invoice line (same order as
+    # ExtractedDoc.lines); None for credit notes or when no PO was matched.
+    po_products: list[str] | None = None
 
 
 def _clean_str(value: Any) -> str | None:

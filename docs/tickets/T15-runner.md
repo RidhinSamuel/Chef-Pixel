@@ -1,6 +1,6 @@
 # T15 Runner: orchestration, deadline, error isolation
 
-Status: todo
+Status: done (pending review)
 Depends on: all of T03-T14
 
 ## Goal
@@ -31,3 +31,12 @@ Run the whole pipeline over the inbox within the limits and never lose a result 
 ## Acceptance
 - Full run on the samples in the container against the mock ERP in under 5 minutes.
 - Killing the model relay mid-run still produces 20 lines.
+
+## Notes (phase 3 developer)
+- Phase B runs in the main thread in (client, id) order while Phase A continues, so each line is written as
+  soon as it is decided. Duplicate ids across companies: first kept, others logged and skipped.
+- Deadline: per-email Phase A cap 120 s; after `DEADLINE_SECONDS` remaining emails get fallback lines; a
+  watchdog writes missing lines at deadline + 30 s except for an email whose draft creation is in flight;
+  a draft is never started for an id that already has a line or with < 60 s left. Hung threads: `os._exit(0)`
+  after all lines are written.
+- `main()` returns 0 when INBOX_DIR/OUTPUT_FILE are missing (T01 test).

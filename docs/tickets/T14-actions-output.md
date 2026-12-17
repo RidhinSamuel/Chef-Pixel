@@ -1,6 +1,6 @@
 # T14 Draft creation and result lines
 
-Status: todo
+Status: done (pending review)
 Depends on: T02, T05, T11, T13
 
 ## Goal
@@ -40,3 +40,9 @@ Create exactly one draft for each `draft` decision, and write one valid result l
   decision is `review` (and `create_draft` has already polled the ERP for a draft it may have made).
 - An email from a folder that is not one of the three companies gets `client: "nord"` in its line
   (schema enum) and a reason that says so (T02); never create a draft for it.
+
+## Notes (phase 3 developer)
+- `actions.create_if_draft` is the only caller of `erp.create_draft`; `draft_seconds_needed(erp)` gives the
+  runner the 60 s rule. A missing rate/field -> no call, `None`.
+- `ResultWriter` truncates the file at start, writes + flush + fsync per line, at most one line per id;
+  `build_result` turns a draft without bill id into review ("Draft could not be created; please check.").

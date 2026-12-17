@@ -1,6 +1,6 @@
 # T09 Tier 2/3 extraction with models, and validation
 
-Status: todo
+Status: done (pending review)
 Depends on: T05, T06, T07, T08
 
 ## Goal
@@ -38,3 +38,13 @@ extraction can be trusted.
 ## Acceptance
 - On the 20 samples, combined tiers give correct fields for every bill (measured by T16).
 - Average cloud cost on the samples is printed by the eval and is under 2 units per email.
+
+## Notes (phase 3 developer)
+- Cloud payload = main document visible text only (body: the part after `---`), through
+  `pii.mask_for_cloud`; output restored with `pii.unmask`. If `mask_for_cloud` is not present the cloud is
+  skipped (fail closed). `known_pii` is built lazily (`known_factory`) only when a cloud call is about to happen.
+- Disagreement with tier 1: escalate to Sonnet; accepted only if validated and agreeing with tier 1, or if
+  both models agree. Otherwise `validated=False`, confidence 0.3 -> policy `review`.
+- No cloud tier (no key / budget) but local model configured: local model on unmasked text.
+- validate: tax literal check is skipped only when lines carry several rates (the tax is a sum of printed
+  rows; totals_ok still checks it).

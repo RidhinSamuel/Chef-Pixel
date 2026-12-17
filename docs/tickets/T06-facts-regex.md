@@ -1,6 +1,6 @@
 # T06 Tier 1 extraction: regex and table parsing
 
-Status: todo
+Status: done (pending review)
 Depends on: T04, T05
 
 ## Goal
@@ -47,3 +47,14 @@ generically (French and English, many layouts).
   (`hint="fr"` for French documents), detected per document.
 - `money.totals_ok(doc, rate=None)` never infers a rate from the tax: set `doc.tax_rate` to the single
   rate printed on the document, or pass `rate` explicitly.
+
+## Notes (phase 3 developer)
+- `extract_facts(email, docs, known_po_refs=None, country=None)`, `tier="regex"`. The runner calls it twice: once
+  blind, then with the vendor's confirmed PO refs and country once the vendor is known.
+- Number format: no hint first, then the document's hint (`number_hint`); for line cells every reading is tried
+  and the one where qty x price = printed line total wins (handles `4.785` prices next to `1 047,50` totals).
+- OCR'd documents: PO refs folded O/0, I/l/1, S/5 against the vendor's confirmed POs (unique match only).
+- Added `ExtractedDoc` fields (defaults): `validated`, `problems`, `main_source`, `ocr_used`, `*_date_raw`,
+  `instructions_seen`, `multiple_invoices`, `unreadable_documents`.
+- Samples: 20/20 correct fields at tier 1 alone; 6 synthetic layouts in tests (tabs, 2+ spaces, inline `x`,
+  credit note, label/value on next line, mixed rates).
