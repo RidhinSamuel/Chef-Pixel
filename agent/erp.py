@@ -45,6 +45,12 @@ MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 # first read is immediate). A late commit on the ERP side is still found.
 RECOVERY_WAITS = (0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 8.0)
 RECOVERY_SECONDS = sum(RECOVERY_WAITS)
+# Worst case of one create_draft call (pre-read, POST, recovery), wall clock. The runner (T15) must
+# not start a create_draft with less than this left before its own deadline, and must never write a
+# fallback line for an email whose create_draft is still in flight.
+CREATE_DRAFT_MAX_SECONDS = 60.0
+READ_TIMEOUT_IN_DRAFT = 8.0  # per read inside create_draft (pre-read and recovery reads)
+MAX_RECOVERY_TIMEOUTS = 2  # consecutive read timeouts in recovery: the ERP hangs, stop polling
 
 _SEG = r"[A-Za-z0-9_-]{1,64}"
 _ID = r"[0-9]{1,12}"
@@ -102,10 +108,15 @@ def _json_default(o: Any) -> Any:
 class ErpClient:
     def __init__(self, base_url: str, token: str, *, timeout: float = TIMEOUT_SECONDS,
                  transport: httpx.BaseTransport | None = None,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self.base_url = (base_url or "").rstrip("/")
         self._token = token or ""
         self._sleep = sleep
+        self._clock = clock
+        self._timeout = float(timeout)
+        #: Worst-case duration of one ``create_draft`` call (for the runner's deadline accounting).
+        self.create_draft_max_seconds = CREATE_DRAFT_MAX_SECONDS
         self._vendor_cache: dict[str, list[dict[str, Any]]] = {}
         self._cache_lock = threading.Lock()
         self._http: httpx.Client | None = None
@@ -128,7 +139,8 @@ class ErpClient:
 
     # --- transport ----------------------------------------------------------------------------
     def _send(self, method: str, path: str, *, params: dict[str, Any] | None = None,
-              body: dict[str, Any] | None = None, retry: bool) -> httpx.Response:
+              body: dict[str, Any] | None = None, retry: bool, timeout: float | None = None,
+              retry_timeouts: bool = True) -> httpx.Response:
         _guard(method, path, params)
         if self._http is None:
             raise ErpError("ERP not configured")
@@ -147,11 +159,16 @@ class ErpClient:
             if attempt:
                 self._sleep(RETRY_BACKOFF[min(attempt - 1, len(RETRY_BACKOFF) - 1)])
             try:
+                kwargs: dict[str, Any] = {}
+                if timeout is not None:
+                    kwargs["timeout"] = httpx.Timeout(max(0.1, timeout))
                 resp = self._http.request(method, path, params=clean_params or None,
-                                          content=content, headers=headers)
+                                          content=content, headers=headers, **kwargs)
             except httpx.TransportError as exc:
                 last_exc = exc
                 log.warning("ERP %s %s: %s (attempt %d)", method, path, type(exc).__name__, attempt + 1)
+                if isinstance(exc, httpx.TimeoutException) and not retry_timeouts:
+                    break
                 continue
             if resp.status_code >= 500 and attempt + 1 < attempts:
                 log.warning("ERP %s %s: HTTP %d (attempt %d)", method, path, resp.status_code, attempt + 1)
@@ -248,62 +265,90 @@ class ErpClient:
 
         Any 2xx with a readable ``id`` is a success. When the outcome is unknown (timeout, dropped
         connection, 3xx, 408, 5xx, or a 2xx whose body cannot be read) the request may have
-        created the draft, so the bills of that vendor and number are polled for up to
-        ``RECOVERY_SECONDS``: a new draft there is ours. Reporting ``review`` while our draft
-        exists is an automatic zero, so the bias is towards claiming. Raises ``ErpError`` when no
-        draft can be found (and on 4xx, where the ERP refused the request)."""
+        created the draft, so the bills of that vendor and number are polled (waits of
+        ``RECOVERY_WAITS``): a new draft there is ours. Reporting ``review`` while our draft exists
+        is an automatic zero, so the bias is towards claiming. The whole call (pre-read, POST,
+        recovery) takes at most ``CREATE_DRAFT_MAX_SECONDS``. Raises ``ErpError`` when no draft can
+        be found (and on 4xx, where the ERP refused the request)."""
         c = _client_seg(client)
         body = _validate_draft(payload)
         vid, number = body["vendor_id"], body["invoice_number"]
+        budget = _Budget(self._clock, CREATE_DRAFT_MAX_SECONDS)
         try:
-            before = {b.get("id") for b in self.bills(c, vid, number)}
+            before = {b.get("id") for b in self._timed_bills(c, vid, number, budget, retry=True)}
         except ErpError:
             before = None
+        post_timeout = min(self._timeout, budget.left())
         try:
-            resp = self._send("POST", f"/clients/{quote(c)}/bills", body=body, retry=False)
+            resp = self._send("POST", f"/clients/{quote(c)}/bills", body=body, retry=False,
+                              timeout=post_timeout)
         except (_ErpTimeout, _ErpTransport) as exc:
-            return self._recover_or_raise(c, vid, number, body["source_email"], before, type(exc).__name__)
+            if isinstance(exc, _ErpTimeout):
+                budget.charge(post_timeout)
+            return self._recover_or_raise(c, vid, number, body["source_email"], before, type(exc).__name__, budget)
         status = resp.status_code
         if 200 <= status < 300:
             bill_id = _bill_id_from(resp)
             if bill_id is not None:
                 return bill_id
             return self._recover_or_raise(c, vid, number, body["source_email"], before,
-                                          f"HTTP {status} without a readable bill id")
+                                          f"HTTP {status} without a readable bill id", budget)
         if 300 <= status < 400 or status == 408 or status >= 500:
-            return self._recover_or_raise(c, vid, number, body["source_email"], before, f"HTTP {status}")
+            return self._recover_or_raise(c, vid, number, body["source_email"], before, f"HTTP {status}", budget)
         raise ErpError(f"create_draft: HTTP {status}")
 
+    def _timed_bills(self, client: str, vendor_id: int, number: str, budget: "_Budget", *,
+                     retry: bool) -> list[dict[str, Any]]:
+        """``bills`` read inside create_draft: short timeout, a timeout is never retried."""
+        t = min(READ_TIMEOUT_IN_DRAFT, self._timeout, budget.left())
+        try:
+            data = self._json(self._send("GET", f"/clients/{quote(client)}/bills",
+                                         params={"vendor_id": vendor_id, "number": number},
+                                         retry=retry, timeout=t, retry_timeouts=False), "bills")
+        except _ErpTimeout:
+            budget.charge(t)
+            raise
+        if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
+            raise ErpError("bills: unexpected response shape")
+        return data
+
     def _recover_or_raise(self, client: str, vendor_id: int, number: str, source_email: str,
-                          before: set[Any] | None, what: str) -> int:
-        found = self._recover_draft(client, vendor_id, number, source_email, before)
+                          before: set[Any] | None, what: str, budget: "_Budget | None" = None) -> int:
+        found = self._recover_draft(client, vendor_id, number, source_email, before, budget)
         if found is not None:
             log.warning("create_draft: %s, draft %d found afterwards", what, found)
             return found
         raise ErpError(f"create_draft: {what}, and no new draft was found")
 
     def _recover_draft(self, client: str, vendor_id: int, number: str, source_email: str,
-                       before: set[Any] | None) -> int | None:
-        """Poll the bills of (vendor, number) for a new draft, about ``RECOVERY_SECONDS`` in all.
+                       before: set[Any] | None, budget: "_Budget | None" = None) -> int | None:
+        """Poll the bills of (vendor, number) for a new draft, within the call's time budget.
 
         A candidate is a draft not seen before the POST (when the pre-read worked) whose
         ``source_email``, when the ERP returns it, is ours. Several candidates: the newest
-        (highest id) is claimed."""
+        (highest id) is claimed. Stops early after ``MAX_RECOVERY_TIMEOUTS`` read timeouts in a
+        row (the ERP hangs) or when the next wait plus a read would pass the budget."""
+        budget = budget or _Budget(self._clock, CREATE_DRAFT_MAX_SECONDS)
+        timeouts = 0
         for wait in (0.0,) + RECOVERY_WAITS:
+            if budget.left() < wait + min(READ_TIMEOUT_IN_DRAFT, 1.0):
+                break
             if wait:
                 self._sleep(wait)
+                budget.charge(wait)
             try:
-                data = self._json(self._send("GET", f"/clients/{quote(client)}/bills",
-                                             params={"vendor_id": vendor_id, "number": number},
-                                             retry=False), "bills")
+                data = self._timed_bills(client, vendor_id, number, budget, retry=False)
+            except _ErpTimeout:
+                timeouts += 1
+                if timeouts >= MAX_RECOVERY_TIMEOUTS:
+                    break
+                continue
             except ErpError:
+                timeouts = 0
                 continue
-            if not isinstance(data, list):
-                continue
+            timeouts = 0
             candidates = []
             for b in data:
-                if not isinstance(b, dict):
-                    continue
                 bid = b.get("id")
                 if isinstance(bid, bool) or not isinstance(bid, int):
                     continue
@@ -317,6 +362,24 @@ class ErpClient:
             if candidates:
                 return max(candidates)
         return None
+
+
+class _Budget:
+    """Time left in one create_draft call. Real elapsed time and the time charged for timeouts and
+    waits (which an injected ``sleep`` may not spend for real) are both counted; the larger wins."""
+
+    def __init__(self, clock: Callable[[], float], seconds: float) -> None:
+        self._clock = clock
+        self._start = clock()
+        self._seconds = seconds
+        self._charged = 0.0
+
+    def charge(self, seconds: float) -> None:
+        self._charged += max(0.0, seconds)
+
+    def left(self) -> float:
+        spent = max(self._clock() - self._start, self._charged)
+        return max(0.0, self._seconds - spent)
 
 
 def _bill_id_from(resp: httpx.Response) -> int | None:

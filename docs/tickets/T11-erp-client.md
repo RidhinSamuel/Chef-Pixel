@@ -54,3 +54,22 @@ A small client for the ERP that cannot call a forbidden endpoint.
   failed. Other 4xx raise at once (the ERP refused; nothing was created). Still never sent twice.
 - The recovery reads are single attempts (no GET retries inside the poll); with an ERP that hangs
   every read can take the 20 s timeout, so the worst case is longer than 30 s.
+
+### Rework after the phase 1 review, round 2 (N5)
+- A whole `create_draft` call (pre-read, POST, recovery) takes at most `CREATE_DRAFT_MAX_SECONDS`
+  = 60 s wall clock, also exposed as `ErpClient.create_draft_max_seconds`. Elapsed time is the
+  larger of the real clock (injectable `clock`) and the time charged for timeouts and waits.
+- Reads inside `create_draft` (pre-read and recovery) use an 8 s timeout (`READ_TIMEOUT_IN_DRAFT`)
+  and a timeout is never retried (the pre-read still retries fast 5xx / connection errors). The
+  POST keeps 20 s (less if the budget is shorter). Recovery stops after 2 read timeouts in a row
+  (`MAX_RECOVERY_TIMEOUTS`: the ERP hangs) or when the next wait plus a read would pass the budget.
+  Worst case against a hanging ERP: 8 + 20 + 8 + 0.5 + 8 = 44.5 s (was about 272 s); an ERP that
+  answers slowly is cut at 60 s. A fast-answering ERP still gets the full 29.5 s poll.
+- The tester's virtual-time test counts every hanging request as 20 s whatever its timeout; it
+  passes (80.5 s <= 90 s) because of the 2-timeouts stop. `tests/test_erp.py` checks the 60 s cap
+  with a clock that honours the per-request timeouts.
+- **Requirements for T15:** do not start a `create_draft` with less than
+  `create_draft_max_seconds` left before the run deadline (write the fallback line instead, before
+  any POST). Never write a fallback line for an email while its `create_draft` is in flight: wait
+  for the call to return (it is bounded); a "review" line written while the draft lands is an
+  automatic zero. The runner's deadline must therefore keep at least 60 s of margin for Phase B.

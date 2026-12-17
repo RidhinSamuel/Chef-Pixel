@@ -70,3 +70,47 @@ Turn every `.eml` under `INBOX_DIR/<client>/` into an `Email`, robustly.
   block is replaced by `[uuencoded attachment: name]` in `text_body`. Invalid blocks stay as text.
 - Error notes are recorded once each (at most 50). An unknown company folder is noted.
 - Not changed: peak memory for a 40 MB email (about 234 MB measured by the tester) is unchanged.
+
+### Rework after the phase 1 review, round 2 (N1, N2, N3, N4, N6, judgement (a))
+- **One budget per email (N1).** `HtmlBudget` is shared by all HTML parts of an email: 200,000
+  precise selector checks or 1 s of CPU on them, and 2 s of CPU (`HTML_ANALYSIS_SECONDS`, measured
+  with `time.thread_time`, so parallel workers do not eat each other's budget) for the whole
+  hidden-text analysis. Past the match budget, rules over-match; past the time budget, the rest of
+  the current part and every later HTML part is not analysed and its text goes to
+  `html_hidden_text` (conservative side), with the note "HTML analysis time limit reached". The
+  check runs between parts and every 512 nodes of the walk; one part's BeautifulSoup parse is not
+  interruptible but is bounded by the 2 M character cap. Measured: the tester's 12-part email
+  1.3 s (was 12.6 s), 161 parts / 4 MB 2.2 s (was 169 s), 300 parts 2.3 s.
+- **Unconfirmed rules only hide (N2).** A rule applied without its selector being confirmed (bucket
+  overflow, budget exhausted, selector soupsieve cannot compile, unreadable compound) only adds
+  possible colours/backgrounds to what the element would otherwise have; it never replaces them. It
+  can make text hidden, never visible.
+- **CSS priority is not resolved (N3, orchestrator direction).** Every colour a confirmed rule sets
+  on an element is a possible colour, whatever its specificity, order, `!important`, `@media` or
+  `@layer`; text is hidden when any possible text colour is unreadable (contrast < 1.4) on any
+  possible background. Only clear priorities are applied: an inline `!important` value beats
+  everything, an inline value beats non-important rules (but not `!important` rules, which stay
+  possible), any author rule beats `<font color>` / `bgcolor`. More than 8 possibilities on one
+  element count as unknown (hidden). Known cost: some legitimate text is put on the hidden side,
+  e.g. the common button pattern `a{color:#1a73e8} .btn{background:#1a73e8;color:#fff}` (the
+  button label becomes hidden text). Hidden text is still analysed by T10 and only matters if it is
+  instruction-like. A plain styled HTML invoice stays fully visible (regression test
+  `test_styled_html_invoice_stays_visible`).
+- **Modern colours (N4).** `rgb`/`hsl` (both syntaxes, `none`, angle units), `hwb`, `lab`, `lch`,
+  `oklab`, `oklch` and `color()` (`srgb`, `srgb-linear`, `xyz`, `xyz-d50`, `xyz-d65`; `display-p3`,
+  `a98-rgb`, `prophoto-rgb`, `rec2020` read as sRGB channels) are converted to sRGB. All 148 CSS
+  named colours and the system colours (light mode) are known. A colour function that is not
+  understood (`color-mix()`, relative colours, `calc()` channels, `light-dark()`) counts as unknown,
+  which hides the text; an unknown word or malformed hex is ignored, as browsers do.
+- **Inline blobs (N6).** `data:` URIs of 256+ characters and bare base64-like runs of 10,000+
+  characters are removed (`strip_inline_blobs`, linear) before the per-part and per-email HTML
+  caps, so an inline logo no longer pushes the invoice text to the hidden side.
+- **Folder names and duplicate ids (judgement (a)).** `Email.client` and `list_emails` use the
+  canonical company name for known companies (`Nord` -> `nord`). `list_emails` never returns the
+  same id twice for one company (case-variant folders), and skips an email in an unknown folder
+  whose id is already in a company folder (or in an earlier unknown folder); it logs only a count.
+  Unknown folders with new ids are still processed and keep the schema-valid fallback line.
+  **Requirement for T15:** write at most one result line per email id. Never write a fallback or
+  "unknown folder" line for an id that a company email already has (the score matches by id alone).
+  Two different companies with the same id are both returned (cannot be resolved here); T15 must
+  detect and log it.

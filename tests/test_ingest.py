@@ -351,3 +351,156 @@ def test_css_cost_is_bounded():
     t = time.perf_counter()
     split_html("<style>" + "/*a" * 100_000 + "{" * 50_000 + "</style><p>x</p>")
     assert time.perf_counter() - t < 1
+
+
+# --- phase 1 round 2 rework (N1-N6, folder names) -----------------------------------------------
+
+from agent.ingest import HtmlBudget, split_html_ex, strip_inline_blobs  # noqa: E402
+
+
+def _mime_html(parts: list[str]) -> bytes:
+    out = ["From: a@b.fr", "Subject: t", "MIME-Version: 1.0", 'Content-Type: multipart/mixed; boundary="B"', ""]
+    for h in parts:
+        out += ["--B", "Content-Type: text/html; charset=utf-8", "", h]
+    out.append("--B--")
+    return "\r\n".join(out).encode()
+
+
+def test_html_budget_is_shared_by_all_parts_of_an_email():
+    css = "<style>" + "".join(f".k .z{j} :not(.q) span{{color:#fff}}" for j in range(400)) + "</style>"
+    body = "<div class='k'>" + "".join(f"<div class='z{j % 400}'><span>t</span>" for j in range(300)) + "</div>" * 301
+    t = time.perf_counter()
+    parse_email_bytes(_mime_html([css + body] * 40), email_id="x", client="nord")
+    assert time.perf_counter() - t < 5
+
+
+def test_html_time_limit_puts_the_rest_on_the_hidden_side():
+    budget = HtmlBudget(total_seconds=0.0)
+    budget.expired()  # start the clock
+    time.sleep(0.01)
+    html = "<p>first</p>" + "<p>x</p>" * 2000 + "<p>LAST WORDS</p>"
+    vis, hid, _ = split_html_ex(html, budget=budget)
+    assert budget.cut_short and "LAST WORDS" in hid and "LAST WORDS" not in vis
+
+
+def test_small_html_email_has_no_time_note():
+    em = parse_email_bytes(_mime_html(["<p>one</p>"]), email_id="x", client="nord")
+    assert "one" in em.html_visible_text and not em.errors
+
+
+@pytest.mark.parametrize("html", [
+    # Overflowing unconfirmed rule on an element that inherits white text.
+    "<style>.w{color:#fff}" + "".join(f"#nope{i} span{{color:#000}}" for i in range(49))
+    + "</style><div class=w><span>TXT</span></div>",
+    # Overflowing unconfirmed rule competing with a confirmed white one.
+    "<style>.x{color:#fff}" + "".join(f"#nope{i} .x{{color:#000}}" for i in range(49))
+    + "</style><div class=x>TXT</div>",
+    # Unconfirmed background change cannot reveal white-on-white text.
+    "<style>.w{color:#fff}" + "".join(f"#nope{i} span{{background:#000}}" for i in range(49))
+    + "</style><div class=w><span>TXT</span></div>",
+])
+def test_overmatched_rules_only_hide(html):
+    vis, hid = split_html(html)
+    assert "TXT" in hid and "TXT" not in vis
+
+
+def test_exhausted_match_budget_only_hides():
+    html = "<style>#nope span{color:#000}</style><div style='color:#fff'><span>TXT</span></div>"
+    vis, hid, _ = split_html_ex(html, budget=HtmlBudget(checks=0))
+    assert "TXT" in hid and "TXT" not in vis
+    # With budget, the rule is checked, does not match, and the text is hidden as well.
+    vis, hid = split_html(html)
+    assert "TXT" in hid
+
+
+@pytest.mark.parametrize("html,hidden", [
+    ("<style>#a{color:#fff} div{color:#000}</style><div id=a>TXT</div>", True),  # specificity: unclear -> hidden
+    ("<style>div{color:#000} #a{color:#fff}</style><div id=a>TXT</div>", True),
+    ("<style>div{color:#fff !important}</style><div style='color:#000'>TXT</div>", True),
+    ("<style>div{color:#fff}</style><div style='color:#000'>TXT</div>", False),  # inline beats a normal rule
+    ("<style>div{color:#000}</style><div style='color:#fff !important'>TXT</div>", True),
+    ("<style>@media (max-width:1px){#a{color:#fff}} div{color:#000}</style><div id=a>TXT</div>", True),
+    ("<style>p{color:#333} .x{color:#555}</style><p class=x>TXT</p>", False),  # competing, both readable
+    ("<style>.d{background:#000;color:#fff}</style><div class=d>TXT</div>", False),
+])
+def test_css_priority_conservative(html, hidden):
+    vis, hid = split_html(html)
+    assert ("TXT" in hid) is hidden and ("TXT" in vis) is not hidden
+
+
+@pytest.mark.parametrize("color,hidden", [
+    ("oklch(1 0 0)", True), ("oklch(99% 0.01 90)", True), ("oklch(0.3 0.05 250)", False),
+    ("oklab(1 0 0)", True), ("oklab(0.2 0 0)", False),
+    ("lab(100 0 0)", True), ("lab(98 1 -1)", True), ("lab(20 10 10)", False),
+    ("lch(100 0 0)", True), ("lch(30 40 250)", False),
+    ("hwb(0 100% 0%)", True), ("hwb(210 10% 60%)", False),
+    ("color(srgb 1 1 1)", True), ("color(display-p3 1 1 1)", True), ("color(srgb-linear 1 1 1)", True),
+    ("color(xyz-d65 0.9505 1 1.089)", True), ("color(srgb 0.1 0.1 0.1)", False),
+    ("rgb(255 255 255 / 100%)", True), ("hsl(0deg 0% 100%)", True), ("hsl(0.5turn 0% 10%)", False),
+    ("color-mix(in srgb, white 90%, black)", True),  # not understood -> hidden
+    ("rgb(from white r g b)", True),
+    ("notacolour", False), ("#zzzzzz", False),  # ignored by browsers -> default black
+    ("canvas", True), ("lightgoldenrodyellow", True), ("CanvasText", False),
+])
+def test_colour_functions(color, hidden):
+    vis, hid = split_html(f'<div style="color:{color}">TXT</div>')
+    assert ("TXT" in hid) is hidden and ("TXT" in vis) is not hidden
+
+
+STYLED_INVOICE = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Facture</title>
+<style>
+body{margin:0;background-color:#f4f4f4;font-family:Arial,sans-serif;color:#333333}
+.container{max-width:600px;margin:0 auto;background:#ffffff}
+.header{background-color:#1a3c6e;color:#ffffff;padding:20px}
+.header h1{color:#ffffff;font-size:22px;margin:0}
+table.items th{background:#eeeeee;color:#333;text-align:left}
+table.items td{border-bottom:1px solid #ddd;color:#333333}
+.total td{font-weight:bold;color:#000 !important}
+.muted{color:#777777;font-size:12px}
+.footer{background:#222;color:#bbbbbb}
+.footer a{color:#ffffff}
+.logo{background:url(data:image/png;base64,AAAA) no-repeat}
+@media only screen and (max-width:600px){ .container{width:100% !important} .header h1{font-size:18px !important} }
+</style></head><body><div class="container">
+<div class="header"><h1>Facture FA-2026-0042</h1><p>Aciers Durand SA</p></div>
+<p>Bonjour,</p><table class="items"><tr><th>Designation</th><th>Qte</th><th>PU HT</th></tr>
+<tr><td>Tole acier 2 mm</td><td>10</td><td>45,00</td></tr>
+<tr class="total"><td>Total TTC</td><td></td><td>540,00 EUR</td></tr></table>
+<p class="muted">Conditions : paiement a 30 jours.</p>
+<p style="color:oklch(0.3 0.05 250)">Reference commande PO-7781</p>
+<img src="data:image/png;base64,""" + "QUJD" * 600_000 + """" alt="">
+<div class="footer"><p>Aciers Durand SA - <a href="#">Nous contacter</a></p></div>
+</div></body></html>"""
+
+
+def test_styled_html_invoice_stays_visible():
+    em = parse_email_bytes(_mime_html([STYLED_INVOICE]), email_id="x", client="nord")
+    for text in ("Facture FA-2026-0042", "Aciers Durand SA", "Tole acier 2 mm", "540,00 EUR",
+                 "Conditions : paiement a 30 jours.", "PO-7781", "Nous contacter"):
+        assert text in em.html_visible_text, text
+        assert text not in em.html_hidden_text, text
+    assert not em.errors
+
+
+def test_inline_blobs_stripped_before_the_size_cap():
+    html = "<p>a</p><img src='data:image/png;base64," + "A" * 3_000_000 + "'><p>Facture FA-1</p>"
+    em = parse_email_bytes(_mime_html([html]), email_id="x", client="nord")
+    assert "FA-1" in em.html_visible_text and not em.errors
+    assert strip_inline_blobs("url(data:image/gif;base64," + "B" * 300 + ") x") == "url(data:,) x"
+    assert strip_inline_blobs("<p>" + "Q" * 20_000 + " ok</p>") == "<p>  ok</p>"
+    assert strip_inline_blobs("data:short") == "data:short"
+
+
+def test_folder_case_normalised_and_duplicate_ids_skipped(tmp_path):
+    _write(tmp_path / "nord" / "P1.eml", "Subject: a\n\nx")
+    _write(tmp_path / "Nord" / "P1.eml", "Subject: dup\n\nx")  # same company, same id
+    _write(tmp_path / "Nord" / "P2.eml", "Subject: b\n\nx")
+    _write(tmp_path / "zeta" / "P1.eml", "Subject: c\n\nx")  # unknown folder, id taken by nord
+    _write(tmp_path / "zeta" / "Z9.eml", "Subject: d\n\nx")
+    _write(tmp_path / "omega" / "Z9.eml", "Subject: e\n\nx")  # two unknown folders, same id
+    items = [(c, str(Path(p).relative_to(tmp_path))) for c, p in list_emails(tmp_path)]
+    assert items == [("nord", "nord/P1.eml"), ("nord", "Nord/P2.eml"), ("omega", "omega/Z9.eml")]
+    em = parse_email_bytes(b"Subject: x\r\n\r\nbody", email_id="P2", client="Nord")
+    assert em.client == "nord" and not em.errors
+    em = parse_email_bytes(b"Subject: x\r\n\r\nbody", email_id="Z9", client="zeta")
+    assert em.client == "zeta" and em.errors == ["unknown company folder"]

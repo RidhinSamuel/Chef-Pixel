@@ -373,3 +373,73 @@ def test_module_level_api_uses_settings(mock_erp, monkeypatch):
     finally:
         erp.set_client(None)
         reset_settings()
+
+
+# --- create_draft time bound (phase 1 round 2, N5) -------------------------------------------------
+
+class _VirtualTime:
+    """A clock that advances by the timeout of every hanging request and by every sleep."""
+
+    def __init__(self, read_seconds=None):
+        self.t = 0.0
+        self.read_seconds = read_seconds  # None: GETs hang until their timeout
+        self.posts = 0
+
+    def handler(self, req):
+        timeout = req.extensions["timeout"]["read"]
+        if req.method == "POST":
+            self.posts += 1
+            self.t += timeout
+            raise httpx.ReadTimeout("hang")
+        if self.read_seconds is None or self.read_seconds >= timeout:
+            self.t += timeout
+            raise httpx.ReadTimeout("hang")
+        self.t += self.read_seconds
+        return httpx.Response(200, json=[])
+
+    def sleep(self, s):
+        self.t += s
+
+    def client(self):
+        return ErpClient("http://erp.test", "tok", transport=httpx.MockTransport(self.handler),
+                         sleep=self.sleep, clock=lambda: self.t)
+
+
+@pytest.mark.parametrize("read_seconds", [None, 7.5, 3.0, 0.0])
+def test_create_draft_total_time_capped(read_seconds):
+    vt = _VirtualTime(read_seconds)
+    c = vt.client()
+    with pytest.raises(ErpError):
+        c.create_draft("nord", _payload())
+    assert vt.posts == 1
+    assert vt.t <= erp.CREATE_DRAFT_MAX_SECONDS + 0.01 == c.create_draft_max_seconds + 0.01
+
+
+def test_create_draft_hanging_erp_reads_use_short_timeouts():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.extensions["timeout"]["read"]))
+        raise httpx.ReadTimeout("hang")
+    with pytest.raises(ErpError):
+        _client(handler).create_draft("nord", _payload())
+    gets = [t for m, t in seen if m == "GET"]
+    assert [m for m, _ in seen].count("POST") == 1
+    assert gets and all(t <= erp.READ_TIMEOUT_IN_DRAFT for t in gets)
+    assert len(gets) == 1 + erp.MAX_RECOVERY_TIMEOUTS  # pre-read (not retried) + recovery reads
+
+
+def test_create_draft_slow_recovery_still_claims_late_draft():
+    state = {"posted": False, "reads": 0}
+
+    def handler(req):
+        if req.method == "POST":
+            state["posted"] = True
+            raise httpx.ReadTimeout("t")
+        if state["posted"]:
+            state["reads"] += 1
+            if state["reads"] == 1:
+                raise httpx.ReadTimeout("t")  # one slow read does not stop the recovery
+        rows = [{"id": 7001, "state": "draft"}] if state["posted"] and state["reads"] >= 3 else []
+        return httpx.Response(200, json=rows)
+    assert _client(handler).create_draft("nord", _payload()) == 7001

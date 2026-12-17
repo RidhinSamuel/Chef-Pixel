@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import binascii
 import codecs
+import functools
 import logging
 import os
 import quopri
@@ -19,6 +20,7 @@ from email.message import Message
 from email.parser import BytesParser
 from email.utils import getaddresses
 from pathlib import Path
+from typing import Any
 
 from .models import Attachment, Email, canonical_client
 from .normalize import has_invisible, strip_invisible
@@ -34,6 +36,9 @@ MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 MAX_TEXT_CHARS = 1_000_000  # per body kind (plain, html visible, html hidden)
 MAX_HTML_CHARS = 2_000_000  # html parsed per part
 MAX_HTML_TOTAL_CHARS = 4_000_000  # html analysed for hidden text per email (all parts together)
+HTML_ANALYSIS_SECONDS = 2.0  # CPU time (this thread) for hidden-text analysis per email, all parts
+MIN_INLINE_BLOB_CHARS = 256  # data: URIs at least this long are dropped before the HTML size caps
+MIN_BARE_BLOB_CHARS = 10_000  # so are bare base64-like runs (no spaces) at least this long
 MAX_UU_LINES = 400_000  # uuencoded lines decoded per body
 MAX_HEADER_CHARS = 2_000
 
@@ -45,21 +50,30 @@ KEPT_HEADERS = ("Subject", "From", "Reply-To", "To", "Cc", "Date", "Return-Path"
 def list_emails(inbox_dir: str | os.PathLike[str]) -> list[tuple[str, str]]:
     """``[(client, path), ...]`` for every ``<inbox>/<client>/*.eml``, sorted by (client, id).
 
-    Any sub-folder is a client (unknown names are still processed). Hidden entries and non-.eml
-    files are ignored; the extension check is case-insensitive. A missing inbox gives ``[]``.
+    Any sub-folder is a client (unknown names are still processed). A known company folder is
+    returned under its canonical name (``Nord`` -> ``nord``). One email id never comes back twice
+    for the same company, and an email in an unknown folder whose id a company folder already has
+    is skipped: the result file is matched by id alone, so a second line for that id would override
+    or contradict the real one. Hidden entries and non-.eml files are ignored; the extension check
+    is case-insensitive. A missing inbox gives ``[]``.
     """
     root = Path(inbox_dir)
-    out: list[tuple[str, str, str]] = []
+    found: list[tuple[int, str, str, str]] = []  # (rank, client, id, path)
     try:
-        client_dirs = [d for d in root.iterdir() if d.is_dir() and not d.name.startswith(".")]
+        client_dirs = sorted((d for d in root.iterdir() if d.is_dir() and not d.name.startswith(".")),
+                             key=lambda d: d.name)
     except OSError as exc:
         log.warning("cannot list inbox: %s", type(exc).__name__)
         return []
     for d in client_dirs:
+        canon = canonical_client(d.name)
+        # Rank: 0 exact company folder, 1 case / spacing variant of one, 2 unknown folder.
+        rank = 2 if canon is None else (0 if d.name == canon else 1)
+        client = canon or d.name
         try:
             entries = list(d.iterdir())
         except OSError as exc:
-            log.warning("cannot list client folder %s: %s", d.name, type(exc).__name__)
+            log.warning("cannot list a client folder: %s", type(exc).__name__)
             continue
         for f in entries:
             if f.name.startswith(".") or f.suffix.lower() != ".eml":
@@ -69,7 +83,26 @@ def list_emails(inbox_dir: str | os.PathLike[str]) -> list[tuple[str, str]]:
                     continue
             except OSError:
                 continue
-            out.append((d.name, f.name[: -len(f.suffix)], str(f)))
+            found.append((rank, client, f.name[: -len(f.suffix)], str(f)))
+    found.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
+    out: list[tuple[str, str, str]] = []
+    seen_known: set[str] = set()
+    seen: set[tuple[str, str]] = set()
+    seen_unknown: set[str] = set()
+    skipped = 0
+    for rank, client, email_id, path in found:
+        key = email_id
+        if (client, key) in seen:
+            skipped += 1  # the same company and id twice (case-variant company folders)
+            continue
+        if rank == 2 and (key in seen_known or key in seen_unknown):
+            skipped += 1  # unknown folder: never a second line for an id already listed
+            continue
+        seen.add((client, key))
+        (seen_unknown if rank == 2 else seen_known).add(key)
+        out.append((client, email_id, path))
+    if skipped:
+        log.warning("inbox: %d duplicate email id(s) skipped", skipped)
     out.sort(key=lambda t: (t[0], t[1]))
     return [(client, path) for client, _id, path in out]
 
@@ -96,8 +129,10 @@ def parse_email(client: str, path: str | os.PathLike[str]) -> Email:
 
 def parse_email_bytes(raw: bytes, *, email_id: str, client: str, path: str = "") -> Email:
     """Parse raw RFC 822 bytes. Never raises."""
-    em = Email(id=email_id, client=client, path=path)
-    if canonical_client(client) is None:
+    canon = canonical_client(client)
+    # A known company is stored under its canonical name ("Nord" -> "nord"), as the ERP expects.
+    em = Email(id=email_id, client=canon or client, path=path)
+    if canon is None:
         # Still processed (T03); the result line falls back to a schema-valid client (T02/T14).
         _note(em, "unknown company folder")
     try:
@@ -159,7 +194,7 @@ def _fill(em: Email, msg: Message) -> None:
     plain: list[str] = []
     visible: list[str] = []
     hidden: list[str] = []
-    counter = {"parts": 0, "unnamed": 0, "html_chars": 0}
+    counter: dict[str, Any] = {"parts": 0, "unnamed": 0, "html_chars": 0, "html_budget": HtmlBudget()}
     _walk(msg, em, plain, visible, hidden, counter, top=True)
     em.text_body = _cap("\n\n".join(t for t in plain if t.strip()))
     em.html_visible_text = _cap("\n\n".join(t for t in visible if t.strip()))
@@ -167,7 +202,7 @@ def _fill(em: Email, msg: Message) -> None:
 
 
 def _walk(msg: Message, em: Email, plain: list[str], visible: list[str], hidden: list[str],
-          counter: dict[str, int], top: bool) -> None:
+          counter: dict[str, Any], top: bool) -> None:
     """Iterative walk over the MIME tree (forwarded ``message/rfc822`` parts included)."""
     stack: list[tuple[Message, bool]] = [(msg, top)]
     while stack:
@@ -235,20 +270,31 @@ def _walk(msg: Message, em: Email, plain: list[str], visible: list[str], hidden:
         em.attachments.append(Attachment(filename=filename, content_type=ctype, data=data))
 
 
-def _html_body(text: str, em: Email, counter: dict[str, int]) -> tuple[str, str]:
-    """Split one HTML part, within the per-email budget for hidden-text analysis. HTML beyond the
-    budget is not analysed: its text goes to the hidden side (it cannot be shown as checked)."""
+def _html_body(text: str, em: Email, counter: dict[str, Any]) -> tuple[str, str]:
+    """Split one HTML part, within the per-email budgets for hidden-text analysis (characters and
+    CPU time, shared by all HTML parts). HTML beyond a budget is not analysed: its text goes to the
+    hidden side (it cannot be shown as checked). Inline blobs (``data:`` URIs) are dropped first so
+    an inline logo does not push the invoice text past the size cap."""
+    text = strip_inline_blobs(text)
+    budget: HtmlBudget = counter.setdefault("html_budget", HtmlBudget())
     left = MAX_HTML_TOTAL_CHARS - counter["html_chars"]
     cut = max(0, min(left, MAX_HTML_CHARS))
+    expired = budget.expired()
+    if expired:
+        cut = 0
+        _note(em, "HTML analysis time limit reached, the rest was not analysed for hidden text")
     analysed, rest = text[:cut], text[cut:]
     counter["html_chars"] += len(analysed)
     vis, hid = "", ""
     if analysed:
-        vis, hid, flag = split_html_ex(analysed)
+        vis, hid, flag = split_html_ex(analysed, budget=budget)
         if flag:
             em.invisible_chars = True
+        if budget.cut_short:
+            _note(em, "HTML analysis time limit reached, the rest was not analysed for hidden text")
     if rest:
-        _note(em, "HTML beyond the size limit was not analysed for hidden text")
+        if not expired:
+            _note(em, "HTML beyond the size limit was not analysed for hidden text")
         tail = _tidy(_strip_tags(rest[:MAX_TEXT_CHARS]))
         hid = (hid + "\n" + tail) if hid else tail
     return vis, hid
@@ -257,7 +303,7 @@ def _html_body(text: str, em: Email, counter: dict[str, int]) -> tuple[str, str]
 _UU_BEGIN_RE = re.compile(r"begin(-base64)? [0-7]{3,4} ([^\r\n]{1,255})")
 
 
-def _plain_body(text: str, em: Email, counter: dict[str, int]) -> str:
+def _plain_body(text: str, em: Email, counter: dict[str, Any]) -> str:
     """Text of a plain body; uuencoded (or ``begin-base64``) files inside it become attachments."""
     if "begin " not in text and "begin-base64 " not in text:
         return text
@@ -566,16 +612,14 @@ MAX_CSS_CHARS = 200_000  # per <style> block
 MAX_CSS_TOTAL_CHARS = 1_000_000  # per HTML document
 MAX_CSS_RULES = 5_000  # per HTML document
 MAX_SELECTOR_CHARS = 500
-SELECT_NODE_BUDGET = 3_000_000  # soupsieve node visits per HTML document (selectors x elements)
 MIN_CONTRAST = 1.4  # text below this contrast ratio against its background is hidden (WCAG ratio)
 
 _BRACE_RE = re.compile(r"[{}]")
 _CSS_CONTENT_RE = re.compile(r"content\s*:\s*(['\"])([^'\"]{1,500})\1")
 _VAR_RE = re.compile(r"var\(\s*(--[\w-]{1,100})\s*(?:,\s*([^()]{0,200}))?\)")
 _CUSTOM_PROP_RE = re.compile(r"(--[\w-]{1,100})\s*:\s*([^;{}]{0,200})")
-_RGB_RE = re.compile(r"rgba?\(\s*([\d.]+%?)\s*[, ]\s*([\d.]+%?)\s*[, ]\s*([\d.]+%?)\s*(?:[,/]\s*([\d.]+%?)\s*)?\)")
-_HSL_RE = re.compile(r"hsla?\(\s*([\d.]+)(?:deg)?\s*[, ]\s*([\d.]+)%\s*[, ]\s*([\d.]+)%\s*(?:[,/]\s*([\d.]+%?)\s*)?\)")
-_COLOR_TOKEN_RE = re.compile(r"#[0-9a-f]{3,8}\b|rgba?\([^()]{0,80}\)|hsla?\([^()]{0,80}\)|\b[a-z]{3,20}\b")
+_COLOR_TOKEN_RE = re.compile(
+    r"#[0-9a-f]{3,8}\b|(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\([^()]{0,200}\)|\b[a-z]{3,20}\b")
 _SIZE_RE = re.compile(r"^(-?[\d.]+)\s*(px|pt|em|rem|%|vw|vh|ex|ch)?$")
 _FONT_SIZE_IN_SHORTHAND_RE = re.compile(r"(?:^|\s)(-?[\d.]+(?:px|pt|em|rem|%|vw|vh)?)(?=/|\s|$)")
 _NUM_PCT_RE = re.compile(r"(-?[\d.]+)\s*(%|px)?")
@@ -590,27 +634,48 @@ _RELEVANT_PROPS = frozenset(
     "-webkit-text-fill-color mso-hide zoom".split()
 )
 
-_NAMED_COLORS = {
-    "white": (255, 255, 255), "snow": (255, 250, 250), "ivory": (255, 255, 240), "ghostwhite": (248, 248, 255),
-    "whitesmoke": (245, 245, 245), "floralwhite": (255, 250, 240), "seashell": (255, 245, 238),
-    "mintcream": (245, 255, 250), "azure": (240, 255, 255), "aliceblue": (240, 248, 255),
-    "honeydew": (240, 255, 240), "lavenderblush": (255, 240, 245), "linen": (250, 240, 230),
-    "oldlace": (253, 245, 230), "cornsilk": (255, 248, 220), "beige": (245, 245, 220),
-    "lightyellow": (255, 255, 224), "lightcyan": (224, 255, 255), "lavender": (230, 230, 250),
-    "gainsboro": (220, 220, 220), "lightgray": (211, 211, 211), "lightgrey": (211, 211, 211),
-    "silver": (192, 192, 192), "darkgray": (169, 169, 169), "darkgrey": (169, 169, 169),
-    "gray": (128, 128, 128), "grey": (128, 128, 128), "dimgray": (105, 105, 105), "dimgrey": (105, 105, 105),
-    "black": (0, 0, 0), "red": (255, 0, 0), "maroon": (128, 0, 0), "darkred": (139, 0, 0),
-    "green": (0, 128, 0), "darkgreen": (0, 100, 0), "lime": (0, 255, 0), "olive": (128, 128, 0),
-    "yellow": (255, 255, 0), "navy": (0, 0, 128), "darkblue": (0, 0, 139), "blue": (0, 0, 255),
-    "midnightblue": (25, 25, 112), "teal": (0, 128, 128), "aqua": (0, 255, 255), "cyan": (0, 255, 255),
-    "purple": (128, 0, 128), "fuchsia": (255, 0, 255), "magenta": (255, 0, 255), "orange": (255, 165, 0),
-    "brown": (165, 42, 42), "pink": (255, 192, 203), "darkslategray": (47, 79, 79),
-    "darkslategrey": (47, 79, 79), "slategray": (112, 128, 144), "lightslategray": (119, 136, 153),
+_NAMED_HEX = (
+    "aliceblue=f0f8ff antiquewhite=faebd7 aqua=00ffff aquamarine=7fffd4 azure=f0ffff beige=f5f5dc bisque=ffe4c4 "
+    "black=000000 blanchedalmond=ffebcd blue=0000ff blueviolet=8a2be2 brown=a52a2a burlywood=deb887 "
+    "cadetblue=5f9ea0 chartreuse=7fff00 chocolate=d2691e coral=ff7f50 cornflowerblue=6495ed cornsilk=fff8dc "
+    "crimson=dc143c cyan=00ffff darkblue=00008b darkcyan=008b8b darkgoldenrod=b8860b darkgray=a9a9a9 "
+    "darkgreen=006400 darkgrey=a9a9a9 darkkhaki=bdb76b darkmagenta=8b008b darkolivegreen=556b2f darkorange=ff8c00 "
+    "darkorchid=9932cc darkred=8b0000 darksalmon=e9967a darkseagreen=8fbc8f darkslateblue=483d8b "
+    "darkslategray=2f4f4f darkslategrey=2f4f4f darkturquoise=00ced1 darkviolet=9400d3 deeppink=ff1493 "
+    "deepskyblue=00bfff dimgray=696969 dimgrey=696969 dodgerblue=1e90ff firebrick=b22222 floralwhite=fffaf0 "
+    "forestgreen=228b22 fuchsia=ff00ff gainsboro=dcdcdc ghostwhite=f8f8ff gold=ffd700 goldenrod=daa520 gray=808080 "
+    "green=008000 greenyellow=adff2f grey=808080 honeydew=f0fff0 hotpink=ff69b4 indianred=cd5c5c indigo=4b0082 "
+    "ivory=fffff0 khaki=f0e68c lavender=e6e6fa lavenderblush=fff0f5 lawngreen=7cfc00 lemonchiffon=fffacd "
+    "lightblue=add8e6 lightcoral=f08080 lightcyan=e0ffff lightgoldenrodyellow=fafad2 lightgray=d3d3d3 "
+    "lightgreen=90ee90 lightgrey=d3d3d3 lightpink=ffb6c1 lightsalmon=ffa07a lightseagreen=20b2aa "
+    "lightskyblue=87cefa lightslategray=778899 lightslategrey=778899 lightsteelblue=b0c4de lightyellow=ffffe0 "
+    "lime=00ff00 limegreen=32cd32 linen=faf0e6 magenta=ff00ff maroon=800000 mediumaquamarine=66cdaa "
+    "mediumblue=0000cd mediumorchid=ba55d3 mediumpurple=9370db mediumseagreen=3cb371 mediumslateblue=7b68ee "
+    "mediumspringgreen=00fa9a mediumturquoise=48d1cc mediumvioletred=c71585 midnightblue=191970 mintcream=f5fffa "
+    "mistyrose=ffe4e1 moccasin=ffe4b5 navajowhite=ffdead navy=000080 oldlace=fdf5e6 olive=808000 olivedrab=6b8e23 "
+    "orange=ffa500 orangered=ff4500 orchid=da70d6 palegoldenrod=eee8aa palegreen=98fb98 paleturquoise=afeeee "
+    "palevioletred=db7093 papayawhip=ffefd5 peachpuff=ffdab9 peru=cd853f pink=ffc0cb plum=dda0dd powderblue=b0e0e6 "
+    "purple=800080 rebeccapurple=663399 red=ff0000 rosybrown=bc8f8f royalblue=4169e1 saddlebrown=8b4513 "
+    "salmon=fa8072 sandybrown=f4a460 seagreen=2e8b57 seashell=fff5ee sienna=a0522d silver=c0c0c0 skyblue=87ceeb "
+    "slateblue=6a5acd slategray=708090 slategrey=708090 snow=fffafa springgreen=00ff7f steelblue=4682b4 tan=d2b48c "
+    "teal=008080 thistle=d8bfd8 tomato=ff6347 turquoise=40e0d0 violet=ee82ee wheat=f5deb3 white=ffffff "
+    "whitesmoke=f5f5f5 yellow=ffff00 yellowgreen=9acd32 "
+    # CSS system colours, as rendered in light mode.
+    "canvas=ffffff canvastext=000000 field=ffffff fieldtext=000000 buttonface=f0f0f0 buttontext=000000 "
+    "buttonborder=767676 graytext=6d6d6d linktext=0000ee visitedtext=551a8b activetext=ff0000 highlight=3390ff "
+    "highlighttext=ffffff mark=ffff00 marktext=000000 window=ffffff windowtext=000000 accentcolor=0075ff "
+    "accentcolortext=ffffff selecteditem=3390ff selecteditemtext=ffffff"
+)
+_NAMED_COLORS: dict[str, tuple[int, int, int]] = {
+    k: (int(v[0:2], 16), int(v[2:4], 16), int(v[4:6], 16))
+    for k, v in (item.split("=") for item in _NAMED_HEX.split())
 }
 _WHITE = (255.0, 255.0, 255.0)
 _BLACK = (0.0, 0.0, 0.0)
 Rgba = tuple  # (r, g, b, alpha) floats
+_SKIP = "skip"  # a colour value that sets nothing (inherit, currentcolor, invalid): keeps the inherited one
+# Keywords that leave the inherited colour (for ``color``) in place.
+_COLOR_KEYWORDS = frozenset(("inherit", "initial", "unset", "revert", "revert-layer", "currentcolor", "auto", "none"))
 
 
 def _resolve_vars(value: str, variables: dict[str, str]) -> str:
@@ -621,14 +686,19 @@ def _resolve_vars(value: str, variables: dict[str, str]) -> str:
     return value
 
 
-def _parse_style(style: str, variables: dict[str, str] | None = None) -> dict[str, str]:
+def _parse_style(style: str, variables: dict[str, str] | None = None,
+                 important: set[str] | None = None) -> dict[str, str]:
+    """Declarations of a style attribute or rule body. ``important`` receives the properties
+    declared ``!important``."""
     out: dict[str, str] = {}
     for decl in style[:4000].split(";"):
         if ":" not in decl:
             continue
         k, v = decl.split(":", 1)
         k = k.strip().lower()
-        v = v.strip().lower().replace("!important", "").strip()
+        v = v.strip().lower()
+        is_important = "!important" in v or "! important" in v
+        v = v.replace("! important", "!important").replace("!important", "").strip()
         if not k:
             continue
         if k.startswith("--"):
@@ -638,11 +708,16 @@ def _parse_style(style: str, variables: dict[str, str] | None = None) -> dict[st
         if variables and "var(" in v:
             v = _resolve_vars(v, variables)
         out[k] = v
+        if important is not None:
+            if is_important:
+                important.add(k)
+            else:
+                important.discard(k)
     return out
 
 
 def _alpha(s: str | None) -> float:
-    if s is None:
+    if s is None or s == "none":
         return 1.0
     try:
         return float(s[:-1]) / 100 if s.endswith("%") else float(s)
@@ -650,25 +725,166 @@ def _alpha(s: str | None) -> float:
         return 1.0
 
 
-def _channel(s: str) -> float:
-    try:
-        v = float(s[:-1]) * 2.55 if s.endswith("%") else float(s)
-    except ValueError:
-        return 0.0
-    return min(255.0, max(0.0, v))
-
-
 def _hsl_to_rgb(h: float, s: float, l: float) -> tuple[float, float, float]:
     import colorsys
-    r, g, b = colorsys.hls_to_rgb((h % 360) / 360, min(1.0, l / 100), min(1.0, s / 100))
+    r, g, b = colorsys.hls_to_rgb((h % 360) / 360, min(1.0, max(0.0, l / 100)), min(1.0, max(0.0, s / 100)))
     return r * 255, g * 255, b * 255
 
 
+_FUNC_COLOR_RE = re.compile(r"(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(([^()]{0,200})\)")
+_NUMBER_RE = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?")
+_ANGLE_UNITS = {"deg": 1.0, "rad": 57.29577951308232, "grad": 0.9, "turn": 360.0, "": 1.0}
+
+
+class _BadColor(ValueError):
+    pass
+
+
+def _num(tok: str, pct_scale: float = 1.0) -> float:
+    """A number or percentage token (``none`` is 0). ``pct_scale`` is the value of 100 %."""
+    if tok == "none":
+        return 0.0
+    if tok.endswith("%"):
+        m = _NUMBER_RE.fullmatch(tok[:-1])
+        if not m:
+            raise _BadColor(tok)
+        return float(tok[:-1]) / 100 * pct_scale
+    if not _NUMBER_RE.fullmatch(tok):
+        raise _BadColor(tok)
+    return float(tok)
+
+
+def _angle(tok: str) -> float:
+    if tok == "none":
+        return 0.0
+    m = _NUMBER_RE.match(tok)
+    if not m or tok[m.end():] not in _ANGLE_UNITS:
+        raise _BadColor(tok)
+    return float(m.group()) * _ANGLE_UNITS[tok[m.end():]]
+
+
+def _encode_srgb(c: float) -> float:
+    c = min(1.0, max(0.0, c))
+    return 12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055
+
+
+def _linear_to_rgb(r: float, g: float, b: float) -> tuple[float, float, float]:
+    return _encode_srgb(r) * 255, _encode_srgb(g) * 255, _encode_srgb(b) * 255
+
+
+def _xyz_to_rgb(x: float, y: float, z: float, d50: bool) -> tuple[float, float, float]:
+    if d50:  # Bradford-adapted XYZ D50 -> linear sRGB
+        m = ((3.1338561, -1.6168667, -0.4906146), (-0.9787684, 1.9161415, 0.0334540),
+             (0.0719453, -0.2289914, 1.4052427))
+    else:
+        m = ((3.2409699, -1.5373832, -0.4986108), (-0.9692436, 1.8759675, 0.0415551),
+             (0.0556301, -0.2039770, 1.0569715))
+    return _linear_to_rgb(*(row[0] * x + row[1] * y + row[2] * z for row in m))
+
+
+def _lab_to_rgb(L: float, a: float, b: float) -> tuple[float, float, float]:
+    eps, kappa = 216 / 24389, 24389 / 27
+    fy = (L + 16) / 116
+    fx, fz = fy + a / 500, fy - b / 200
+
+    def finv(t: float) -> float:
+        return t ** 3 if t ** 3 > eps else (116 * t - 16) / kappa
+    y = fy ** 3 if L > kappa * eps else L / kappa
+    return _xyz_to_rgb(0.96422 * finv(fx), y, 0.82521 * finv(fz), d50=True)
+
+
+def _oklab_to_rgb(L: float, a: float, b: float) -> tuple[float, float, float]:
+    l_ = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3
+    m_ = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3
+    s_ = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3
+    return _linear_to_rgb(4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s_,
+                          -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s_,
+                          -0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s_)
+
+
+def _polar(c: float, h: float) -> tuple[float, float]:
+    import math
+    return c * math.cos(math.radians(h)), c * math.sin(math.radians(h))
+
+
+def _parse_function_color(name: str, args: str) -> Rgba:
+    """CSS colour functions (CSS Color 3 and 4). Raises ``_BadColor`` when not understood."""
+    main, _, alpha_part = args.replace(",", " ").partition("/")
+    toks = main.split()
+    alpha_toks = alpha_part.split()
+    if len(alpha_toks) > 1:
+        raise _BadColor(args)
+    space = ""
+    if name == "color":
+        if not toks:
+            raise _BadColor(args)
+        space, toks = toks[0], toks[1:]
+    elif name in ("rgb", "rgba", "hsl", "hsla") and len(toks) == 4 and not alpha_toks:
+        alpha_toks = [toks.pop()]  # legacy comma syntax with alpha
+    if len(toks) != 3:
+        raise _BadColor(args)
+    alpha = _alpha(alpha_toks[0]) if alpha_toks else 1.0
+    if alpha_toks:
+        _num(alpha_toks[0], 1.0)  # validate
+    t0, t1, t2 = toks
+    if name in ("rgb", "rgba"):
+        rgb = tuple(min(255.0, max(0.0, _num(t, 255.0))) for t in toks)
+    elif name in ("hsl", "hsla"):
+        rgb = _hsl_to_rgb(_angle(t0), _num(t1, 100.0), _num(t2, 100.0))
+    elif name == "hwb":
+        h, w, bl = _angle(t0), _num(t1, 100.0) / 100, _num(t2, 100.0) / 100
+        w, bl = max(0.0, w), max(0.0, bl)
+        if w + bl >= 1:
+            gray = w / (w + bl) * 255
+            rgb = (gray, gray, gray)
+        else:
+            base = _hsl_to_rgb(h, 100.0, 50.0)
+            rgb = tuple(c * (1 - w - bl) + w * 255 for c in base)
+    elif name == "lab":
+        rgb = _lab_to_rgb(_num(t0, 100.0), _num(t1, 125.0), _num(t2, 125.0))
+    elif name == "lch":
+        a, b = _polar(_num(t1, 150.0), _angle(t2))
+        rgb = _lab_to_rgb(_num(t0, 100.0), a, b)
+    elif name == "oklab":
+        rgb = _oklab_to_rgb(_num(t0, 1.0), _num(t1, 0.4), _num(t2, 0.4))
+    elif name == "oklch":
+        a, b = _polar(_num(t1, 0.4), _angle(t2))
+        rgb = _oklab_to_rgb(_num(t0, 1.0), a, b)
+    else:  # color(<space> c1 c2 c3)
+        c = [_num(t, 1.0) for t in toks]
+        if space in ("srgb", "display-p3", "a98-rgb", "prophoto-rgb", "rec2020"):
+            rgb = tuple(min(1.0, max(0.0, v)) * 255 for v in c)  # wide-gamut spaces read as sRGB (close enough)
+        elif space == "srgb-linear":
+            rgb = _linear_to_rgb(*c)
+        elif space in ("xyz", "xyz-d65"):
+            rgb = _xyz_to_rgb(*c, d50=False)
+        elif space == "xyz-d50":
+            rgb = _xyz_to_rgb(*c, d50=True)
+        else:
+            raise _BadColor(space)
+    r, g, b = (min(255.0, max(0.0, float(x))) for x in rgb)
+    return (r, g, b, min(1.0, max(0.0, alpha)))
+
+
 def _parse_color(value: str | None) -> Rgba | None:
-    """(r, g, b, alpha) of a CSS colour value, or ``None`` when unknown (inherit, gradients...)."""
+    """(r, g, b, alpha) of a CSS colour value, or ``None`` when not understood."""
+    c = _color_candidate(value)
+    return c if isinstance(c, tuple) else None
+
+
+def _color_candidate(value: str | None):
+    """What a colour value does, conservatively:
+
+    - ``(r, g, b, alpha)``: a colour that was understood;
+    - ``_SKIP``: nothing (``inherit``, ``currentcolor``, an unknown word or a malformed hex value,
+      which a browser ignores);
+    - ``None``: a colour function that was not understood (``color-mix()``, relative colours,
+      ``calc()`` channels...). It could be anything, white included, so it counts as hiding."""
     if not value:
-        return None
+        return _SKIP
     v = value.strip().lower()
+    if not v or v in _COLOR_KEYWORDS:
+        return _SKIP
     if v == "transparent":
         return (0.0, 0.0, 0.0, 0.0)
     if v in _NAMED_COLORS:
@@ -683,34 +899,43 @@ def _parse_color(value: str | None) -> Rgba | None:
                 r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
                 a = int(h[6:8], 16) / 255 if len(h) == 8 else 1.0
             except ValueError:
-                return None
+                return _SKIP
             return (float(r), float(g), float(b), a)
-        return None
-    m = _RGB_RE.match(v)
-    if m:
-        return (_channel(m.group(1)), _channel(m.group(2)), _channel(m.group(3)), _alpha(m.group(4)))
-    m = _HSL_RE.match(v)
+        return _SKIP
+    m = _FUNC_COLOR_RE.fullmatch(v)
     if m:
         try:
-            r, g, b = _hsl_to_rgb(float(m.group(1)), float(m.group(2)), float(m.group(3)))
-        except ValueError:
+            return _parse_function_color(m.group(1), m.group(2).strip())
+        except (_BadColor, ValueError, OverflowError, ZeroDivisionError):
             return None
-        return (r, g, b, _alpha(m.group(4)))
-    return None
+    if "(" in v:
+        return None  # an unknown function: could be any colour
+    return _SKIP
+
+
+def _background_candidate(decls: dict[str, str]):
+    """Like :func:`_color_candidate`, for ``background-color`` / ``background``."""
+    v = decls.get("background-color")
+    if v:
+        if v.strip() == "currentcolor":
+            return None  # same as the text colour: could hide it
+        return _color_candidate(v)
+    v = decls.get("background")
+    if not v:
+        return _SKIP
+    v = v[:500]
+    if "currentcolor" in v:
+        return None
+    for tok in _COLOR_TOKEN_RE.findall(v):
+        c = _color_candidate(tok)
+        if c is not _SKIP:
+            return c
+    return _SKIP
 
 
 def _background_color(decls: dict[str, str]) -> Rgba | None:
-    v = decls.get("background-color")
-    if v:
-        return _parse_color(v)
-    v = decls.get("background")
-    if not v:
-        return None
-    for tok in _COLOR_TOKEN_RE.findall(v[:500]):
-        c = _parse_color(tok)
-        if c is not None:
-            return c
-    return None
+    c = _background_candidate(decls)
+    return c if isinstance(c, tuple) else None
 
 
 def _blend(fg: Rgba, bg: tuple[float, float, float]) -> tuple[float, float, float]:
@@ -864,8 +1089,43 @@ _COMBINATOR_RE = re.compile(r"\s*[>+~]\s*|\s+")
 _COMPOUND_PART_RE = re.compile(r"[.#][\w-]{1,100}|\[[^\[\]]{1,200}\]|:{1,2}[\w-]{1,40}(?:\([^()]{0,200}\))?")
 _ATTR_NAME_RE = re.compile(r"\[\s*([\w:-]{1,100})")
 _TAG_RE = re.compile(r"[a-zA-Z][\w-]{0,40}|\*")
-MATCH_BUDGET = 200_000  # precise soupsieve checks (rule x element) per HTML document
-MATCH_SECONDS = 1.0  # and at most this much time on them
+MATCH_BUDGET = 200_000  # precise soupsieve checks (rule x element) per email, all HTML parts
+MATCH_SECONDS = 1.0  # and at most this much CPU time on them per email
+
+
+class HtmlBudget:
+    """Per-email budget for hidden-text analysis, shared by all HTML parts of one email.
+
+    - ``checks`` / ``MATCH_SECONDS``: precise selector checks; past them rules over-match (they
+      apply on their rightmost compound alone, which only ever adds hiding);
+    - ``HTML_ANALYSIS_SECONDS`` of CPU time (this thread) in all: past it the rest of the email's
+      HTML is not analysed and its text is put on the hidden side.
+    Time is per-thread CPU time, so parallel workers do not eat each other's budget."""
+
+    def __init__(self, total_seconds: float = HTML_ANALYSIS_SECONDS, match_seconds: float = MATCH_SECONDS,
+                 checks: int = MATCH_BUDGET) -> None:
+        self.total_seconds = total_seconds
+        self.match_seconds = match_seconds
+        self.checks = checks
+        self._start: float | None = None  # the clock starts with the first HTML analysed
+        self.cut_short = False  # the last document was cut by the time limit
+
+    def _elapsed(self) -> float:
+        now = time.thread_time()
+        if self._start is None:
+            self._start = now
+        return now - self._start
+
+    def expired(self) -> bool:
+        return self._elapsed() > self.total_seconds
+
+    def can_check(self) -> bool:
+        if self.checks <= 0:
+            return False
+        if self.checks % 256 == 0 and self._elapsed() > min(self.match_seconds, self.total_seconds):
+            self.checks = 0
+            return False
+        return True
 
 
 def _matcher(selector: str):
@@ -886,24 +1146,43 @@ def _matcher(selector: str):
 
 MAX_CHECKED_RULES_PER_KEY = 48  # rules needing a per-element check; more are merged (over-match)
 MAX_KEYS_PER_ELEMENT = 24
+MAX_CANDIDATES = 8  # possible text / background colours tracked per element; more = unknown (hidden)
+
+# A colour candidate: (colour, important, certain). colour is Rgba, or None for "not understood".
+# certain=False marks a rule applied without being confirmed (over-match): it may only add
+# possibilities, never replace the inherited ones, so it can only hide text, never reveal it.
+
+
+def _add_candidate(seq: list, cand: tuple) -> None:
+    if cand in seq:
+        return
+    if len(seq) >= MAX_CANDIDATES:
+        unknown = (None, cand[1], cand[2])
+        if unknown not in seq:
+            seq.append(unknown)
+        return
+    seq.append(cand)
 
 
 class _Effect:
-    """What CSS rules do to an element, as far as hidden text is concerned."""
+    """What CSS rules do to an element, as far as hidden text is concerned. CSS priority
+    (specificity, order, ``!important``, layers, media queries) is deliberately not resolved:
+    every colour a matching rule sets is a possible colour, and text is hidden when any possible
+    colour pair hides it (conservative)."""
 
-    __slots__ = ("hide", "color", "bg")
+    __slots__ = ("hide", "colors", "bgs")
 
-    def __init__(self, hide: bool = False, color=None, bg=None) -> None:
+    def __init__(self, hide: bool = False, colors=None, bgs=None) -> None:
         self.hide = hide
-        self.color = color  # (rule order, Rgba) or None
-        self.bg = bg
+        self.colors: list = list(colors or ())
+        self.bgs: list = list(bgs or ())
 
-    def add(self, other: "_Effect") -> None:
+    def add(self, other: "_Effect", certain: bool = True) -> None:
         self.hide = self.hide or other.hide
-        if other.color is not None and (self.color is None or other.color[0] >= self.color[0]):
-            self.color = other.color
-        if other.bg is not None and (self.bg is None or other.bg[0] >= self.bg[0]):
-            self.bg = other.bg
+        for c in other.colors:
+            _add_candidate(self.colors, c if certain else (c[0], c[1], False))
+        for c in other.bgs:
+            _add_candidate(self.bgs, c if certain else (c[0], c[1], False))
 
 
 class _Rule:
@@ -927,15 +1206,14 @@ class _CssEngine:
     """``<style>`` rules bucketed by the key of their rightmost compound selector (id, class,
     attribute name, tag or ``*``), as browsers do. Per element, only the rules of its own keys are
     looked at. Cost per element is bounded (MAX_KEYS_PER_ELEMENT x MAX_CHECKED_RULES_PER_KEY), and
-    the precise soupsieve check of combinators and pseudo-classes has a global budget; past it a
-    rule is applied on its rightmost compound alone (over-matching: hiding too much is the safe side
-    for hidden-text detection). Specificity is ignored: later rules win."""
+    the precise soupsieve check of combinators and pseudo-classes has a per-email budget
+    (:class:`HtmlBudget`); past it a rule is applied on its rightmost compound alone. Such an
+    unconfirmed rule may only hide text (it adds possibilities), never make it visible again."""
 
-    def __init__(self, css_blocks: list[str], variables: dict[str, str]) -> None:
-        self.merged: dict[tuple[str, str], _Effect] = {}
+    def __init__(self, css_blocks: list[str], variables: dict[str, str], budget: HtmlBudget) -> None:
+        self.merged: dict[tuple[str, str], list[tuple[_Effect, bool]]] = {}
         self.checked: dict[tuple[str, str], list[_Rule]] = {}
-        self.budget = MATCH_BUDGET
-        self.deadline: float | None = None
+        self.budget = budget
         self._matchers: dict[str, object] = {}
         parsed: list[tuple[str, str]] = []
         total = 0
@@ -950,13 +1228,14 @@ class _CssEngine:
                 parsed.append((sel, body))
             if len(parsed) >= MAX_CSS_RULES:
                 break
-        for order, (sel_text, body) in enumerate(parsed[:MAX_CSS_RULES]):
+        for sel_text, body in parsed[:MAX_CSS_RULES]:
             if not sel_text or sel_text.startswith("@") or len(sel_text) > MAX_SELECTOR_CHARS:
                 continue
-            decls = _parse_style(body, variables)
+            important: set[str] = set()
+            decls = _parse_style(body, variables, important)
             if not (decls.keys() & _RELEVANT_PROPS):
                 continue
-            effect = _decls_effect(decls, order)
+            effect = _decls_effect(decls, important)
             if effect is None:
                 continue
             for sel in sel_text.split(","):
@@ -968,6 +1247,16 @@ class _CssEngine:
     def empty(self) -> bool:
         return not self.merged and not self.checked
 
+    def _merge(self, key: tuple[str, str], effect: _Effect, certain: bool) -> None:
+        entries = self.merged.setdefault(key, [])
+        for e, c in entries:
+            if c == certain:
+                e.add(effect)
+                return
+        e = _Effect()
+        e.add(effect)
+        entries.append((e, certain))
+
     def _add(self, sel: str, effect: _Effect) -> None:
         pieces = [p for p in _COMBINATOR_RE.split(sel) if p]
         if not pieces:
@@ -978,10 +1267,10 @@ class _CssEngine:
         rest = last[m.end():] if m else last
         parts = _COMPOUND_PART_RE.findall(rest)
         if "".join(parts) != rest:
-            parts, tag = [], ""  # unreadable compound: applies to every element (over-match)
-            precise = False
-        else:
-            precise = len(pieces) > 1 or any(p.startswith(":") or (p.startswith("[") and "=" in p) for p in parts)
+            # Unreadable compound: applies to every element, unconfirmed (over-match).
+            self._merge(("*", ""), effect, False)
+            return
+        precise = len(pieces) > 1 or any(p.startswith(":") or (p.startswith("[") and "=" in p) for p in parts)
         if tag == "*":
             tag = ""
         classes = tuple(p[1:].lower() for p in parts if p.startswith("."))
@@ -999,11 +1288,11 @@ class _CssEngine:
             key = ("*", "")
         simple = (len(classes) + len(ids) + len(attrs) + (1 if tag else 0)) <= 1
         if simple and not precise:
-            self.merged.setdefault(key, _Effect()).add(effect)
+            self._merge(key, effect, True)
             return
         bucket = self.checked.setdefault(key, [])
         if len(bucket) >= MAX_CHECKED_RULES_PER_KEY:
-            self.merged.setdefault(key, _Effect()).add(effect)  # over-match the overflow
+            self._merge(key, effect, False)  # over-match the overflow, unconfirmed
             return
         bucket.append(_Rule(tag, classes, ids, attrs, sel, precise, effect))
 
@@ -1030,45 +1319,69 @@ class _CssEngine:
         keys += [("class", c) for c in classes] + [("attr", a) for a in attr_names]
         out: _Effect | None = None
         for key in keys[:MAX_KEYS_PER_ELEMENT + 3]:
-            merged = self.merged.get(key)
-            if merged is not None:
+            for merged, certain in self.merged.get(key, ()):
                 out = out or _Effect()
-                out.add(merged)
+                out.add(merged, certain)
             for rule in self.checked.get(key, ()):
                 if not rule.compound_ok(name, classes, ident, attr_names):
                     continue
-                if rule.precise and self._can_check():
-                    matcher = self._matcher(rule.selector)
-                    if matcher is not None:
-                        self.budget -= 1
-                        try:
-                            if not matcher.match(el):
-                                continue
-                        except Exception:  # noqa: BLE001 - keep the over-match
-                            pass
+                certain = True
+                if rule.precise:
+                    certain = False
+                    if self.budget.can_check():
+                        matcher = self._matcher(rule.selector)
+                        if matcher is not None:
+                            self.budget.checks -= 1
+                            try:
+                                if not matcher.match(el):
+                                    continue
+                                certain = True
+                            except Exception:  # noqa: BLE001 - keep the over-match
+                                pass
                 out = out or _Effect()
-                out.add(rule.effect)
+                out.add(rule.effect, certain)
         return out
 
-    def _can_check(self) -> bool:
-        if self.budget <= 0:
-            return False
-        if self.deadline is None:
-            self.deadline = time.monotonic() + MATCH_SECONDS
-        if self.budget % 256 == 0 and time.monotonic() > self.deadline:
-            self.budget = 0
-            return False
-        return True
+
+def _colour_decls(decls: dict[str, str], important: set[str]):
+    """(text colour candidates, background candidates) a declaration block sets, as
+    ``(colour, important, certain)`` triples."""
+    colors: list = []
+    for k in ("-webkit-text-fill-color", "color"):
+        if k in decls:
+            c = _color_candidate(decls[k])
+            if c is not _SKIP:
+                _add_candidate(colors, (c, k in important, True))
+    bgs: list = []
+    bg = _background_candidate(decls)
+    if bg is not _SKIP:
+        imp = "background-color" in important if "background-color" in decls else "background" in important
+        _add_candidate(bgs, (bg, imp, True))
+    return colors, bgs
 
 
-def _decls_effect(decls: dict[str, str], order: int) -> _Effect | None:
+def _decls_effect(decls: dict[str, str], important: set[str]) -> _Effect | None:
     hide = _style_hides(decls)
-    fg = decls.get("-webkit-text-fill-color") or decls.get("color")
-    color = _parse_color(fg) if fg else None
-    bg = _background_color(decls)
-    if not hide and color is None and bg is None:
+    colors, bgs = _colour_decls(decls, important)
+    if not hide and not colors and not bgs:
         return None
-    return _Effect(hide, (order, color) if color is not None else None, (order, bg) if bg is not None else None)
+    return _Effect(hide, colors, bgs)
+
+
+_INLINE_BLOB_RE = re.compile(r"data:[^\s\"'()<>]{%d,}" % MIN_INLINE_BLOB_CHARS, re.I)
+_BARE_BLOB_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{%d,}" % MIN_BARE_BLOB_CHARS)
+
+
+def strip_inline_blobs(html: str) -> str:
+    """Drop inline ``data:`` URIs and long bare base64-like runs (inline images, fonts): they carry
+    no readable text but count toward the HTML size caps. Linear in ``len(html)``."""
+    if not html:
+        return html
+    if "data:" in html or "DATA:" in html or "Data:" in html:
+        html = _INLINE_BLOB_RE.sub("data:,", html)
+    if len(html) >= MIN_BARE_BLOB_CHARS:
+        html = _BARE_BLOB_RE.sub(" ", html)
+    return html
 
 
 def split_html(html: str) -> tuple[str, str]:
@@ -1081,13 +1394,17 @@ def split_html(html: str) -> tuple[str, str]:
     return vis, hid
 
 
-def split_html_ex(html: str) -> tuple[str, str, bool]:
-    """(visible_text, hidden_text, had_invisible_chars). Never raises."""
+def split_html_ex(html: str, budget: HtmlBudget | None = None) -> tuple[str, str, bool]:
+    """(visible_text, hidden_text, had_invisible_chars). Never raises.
+
+    ``budget`` is the email's shared :class:`HtmlBudget` (a fresh one when not given)."""
     if not html:
         return "", "", False
-    html = html[:MAX_HTML_CHARS]
+    html = strip_inline_blobs(html)[:MAX_HTML_CHARS]
+    budget = budget or HtmlBudget()
+    budget.cut_short = False
     try:
-        return _split_html(html)
+        return _split_html(html, budget)
     except Exception:  # noqa: BLE001 - a pathological document: keep its text on the hidden side
         text = _strip_tags(html)
         return "", _tidy(text), has_invisible(text)
@@ -1097,7 +1414,7 @@ def _strip_tags(html: str) -> str:
     return re.sub(r"<[^<>]{0,2000}>", " ", html)
 
 
-def _split_html(html: str) -> tuple[str, str, bool]:
+def _split_html(html: str, budget: HtmlBudget) -> tuple[str, str, bool]:
     try:
         from bs4 import BeautifulSoup, Comment, NavigableString, Tag
         from bs4.element import Declaration, Doctype, ProcessingInstruction
@@ -1123,18 +1440,27 @@ def _split_html(html: str) -> tuple[str, str, bool]:
         if isinstance(content, str) and content.strip() and meta.get("name"):
             hidden_parts.append(content)
     variables: dict[str, str] = {}
-    engine = _CssEngine(css_blocks, variables)
+    engine = _CssEngine(css_blocks, variables, budget)
 
     visible_parts: list[str] = []
-    default_ctx = ((0.0, 0.0, 0.0, 1.0), _WHITE)  # (text colour, opaque background)
+    # Context: (possible text colours, possible opaque backgrounds).
+    default_ctx = (((0.0, 0.0, 0.0, 1.0),), (_WHITE,))
     # Iterative DFS: (node, hidden, ctx) entries; "\n" sentinels close block elements.
     stack: list[object] = [(soup, False, default_ctx)]
+    steps = 0
+    out_of_time = False
     while stack:
         item = stack.pop()
         if isinstance(item, str):
             visible_parts.append(item)
             continue
         node, hidden, ctx = item  # type: ignore[misc]
+        steps += 1
+        if not out_of_time and steps % 512 == 0 and budget.expired():
+            out_of_time = True  # the rest is not analysed: hidden side (conservative)
+            budget.cut_short = True
+        if out_of_time:
+            hidden = True
         if isinstance(node, Comment):
             text = str(node).strip()
             if text:
@@ -1160,10 +1486,11 @@ def _split_html(html: str) -> tuple[str, str, bool]:
         name = (node.name or "").lower()
         if name == "style":
             continue
-        decls = _inline_decls(node, variables)
+        important: set[str] = set()
+        decls = _inline_decls(node, variables, important)
         effect = engine.effect(node) if not hidden else None
         node_hidden = hidden or name in _NON_RENDERED or _tag_hides(node, decls) or bool(effect and effect.hide)
-        child_ctx = ctx if node_hidden else _element_ctx(node, name, decls, effect, ctx)
+        child_ctx = ctx if node_hidden else _element_ctx(node, name, decls, important, effect, ctx)
         if name == "input":
             if (str(node.get("type", "")).lower() == "hidden") and node.get("value"):
                 hidden_parts.append(str(node.get("value")))
@@ -1203,43 +1530,100 @@ def _split_html(html: str) -> tuple[str, str, bool]:
     return _tidy(visible), _tidy(hidden), flag
 
 
-def _inline_decls(node, variables: dict[str, str]) -> dict[str, str]:
+def _inline_decls(node, variables: dict[str, str], important: set[str] | None = None) -> dict[str, str]:
     style = node.get("style")
     if isinstance(style, str) and style:
-        return _parse_style(style, dict(variables))
+        return _parse_style(style, dict(variables), important)
     return {}
 
 
-def _element_ctx(node, name: str, decls: dict[str, str], effect: _Effect | None, ctx):
-    """Text colour and background colour in effect inside ``node`` (inline style, then CSS
-    rules, then the legacy ``color`` / ``bgcolor`` attributes)."""
-    color, bg = ctx
-    fg_value = decls.get("-webkit-text-fill-color") or decls.get("color")
-    new_color = _parse_color(fg_value) if fg_value else None
-    if new_color is None and effect is not None and effect.color is not None:
-        new_color = effect.color[1]
-    if new_color is None and name == "font":
+def _pick(own: list, inline: list, inline_important: bool, attr: list):
+    """Possible values of one colour property for an element, or ``None`` when it inherits /
+    keeps the parent's. ``own`` holds the rule candidates ``(colour, important, certain)``.
+
+    Clear CSS priority is applied (an inline ``!important`` beats everything, an inline value beats
+    non-important rules, any author rule beats a presentational attribute); everything unclear
+    (specificity, order, ``!important`` rules against inline values) keeps every option."""
+    certain = [c for c, imp, cert in own if cert and imp]
+    normal = [c for c, imp, cert in own if cert and not imp]
+    if inline and inline_important:
+        base = list(inline)
+    else:
+        base = certain + (list(inline) if inline else normal)
+        if not base:
+            base = list(attr)
+    unconfirmed = [c for c, _imp, cert in own if not cert]
+    return (base or None), unconfirmed
+
+
+def _capped(values: list) -> tuple:
+    out: list = []
+    for v in values:
+        if v is not None:
+            v = tuple(round(x, 1) for x in v)
+        if v not in out:
+            out.append(v)
+    if len(out) > MAX_CANDIDATES:
+        return (None,)  # too many possibilities: unknown (hidden)
+    return tuple(out)
+
+
+def _element_ctx(node, name: str, decls: dict[str, str], important: set[str], effect: _Effect | None, ctx):
+    """Possible text colours and backgrounds inside ``node`` (inline style, CSS rules, then the
+    legacy ``color`` / ``bgcolor`` attributes)."""
+    colors, bgs = ctx
+    inline_colors, inline_bgs = _colour_decls(decls, important)
+    rule_colors = effect.colors if effect is not None else []
+    rule_bgs = effect.bgs if effect is not None else []
+
+    attr_color: list = []
+    if name == "font":
         attr = node.get("color")
-        new_color = _parse_color(attr) if isinstance(attr, str) else None
-    if new_color is not None:
-        color = new_color
-    new_bg = _background_color(decls)
-    if new_bg is None and effect is not None and effect.bg is not None:
-        new_bg = effect.bg[1]
-    if new_bg is None:
-        attr = node.get("bgcolor")
         if isinstance(attr, str):
-            new_bg = _parse_color(attr)
-    if new_bg is not None and new_bg[3] > 0:
-        bg = _blend(new_bg, bg)
-    return color, bg
+            c = _color_candidate(attr)
+            if c is not _SKIP and c is not None:  # a bad attribute value is ignored by browsers
+                attr_color = [c]
+    base, unconfirmed = _pick(rule_colors, [c for c, _i, _ in inline_colors],
+                              any(i for _c, i, _ in inline_colors), attr_color)
+    new_colors = list(colors) if base is None else base
+    new_colors = _capped(new_colors + unconfirmed)
+
+    attr_bg: list = []
+    attr = node.get("bgcolor")
+    if isinstance(attr, str):
+        c = _color_candidate(attr)
+        if c is not _SKIP and c is not None:
+            attr_bg = [c]
+    base_bg, unconfirmed_bg = _pick(rule_bgs, [c for c, _i, _ in inline_bgs],
+                                    any(i for _c, i, _ in inline_bgs), attr_bg)
+    if base_bg is None and not unconfirmed_bg:
+        return (new_colors, bgs)
+    layers = list(base_bg or []) + unconfirmed_bg
+    new_bgs: list = [] if base_bg else list(bgs)
+    for layer in layers:
+        for under in bgs:
+            if layer is None or under is None:
+                new_bgs.append(None)
+            elif layer[3] <= 0:
+                new_bgs.append(under)
+            else:
+                new_bgs.append(_blend(layer, under))
+    return (new_colors, _capped(new_bgs))
 
 
+@functools.lru_cache(maxsize=4096)
 def _low_contrast(ctx) -> bool:
-    color, bg = ctx
-    if color[3] < 0.1:
-        return True
-    return _contrast(_blend(color, bg), bg) < MIN_CONTRAST
+    """True when some possible text colour is unreadable on some possible background."""
+    colors, bgs = ctx
+    for color in colors:
+        if color is None or color[3] < 0.1:
+            return True
+        for bg in bgs:
+            if bg is None:
+                return True
+            if _contrast(_blend(color, bg), bg) < MIN_CONTRAST:
+                return True
+    return False
 
 
 def _tag_hides(node, decls: dict[str, str]) -> bool:
