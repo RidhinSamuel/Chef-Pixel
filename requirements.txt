@@ -1,0 +1,7 @@
+# Runtime dependencies (pinned). No model SDKs: model APIs are called with httpx (T08).
+pdfplumber==0.11.10
+pypdf==6.17.0
+pytesseract==0.3.13
+Pillow==13.0.0
+httpx==0.29.0
+beautifulsoup4==4.15.0

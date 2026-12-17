@@ -1,0 +1,7 @@
+# Development and test only (never installed in the image).
+-r requirements.txt
+pytest==9.1.1
+jsonschema==4.26.0
+# Only needed to run the mock ERP locally (tests start it themselves, eval/run_local.sh too).
+fastapi==0.168.1
+uvicorn==0.54.0

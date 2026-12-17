@@ -1,6 +1,6 @@
 # T11 ERP client (allow-listed)
 
-Status: todo
+Status: done (pending review)
 Depends on: T02
 
 ## Goal
@@ -30,3 +30,17 @@ A small client for the ERP that cannot call a forbidden endpoint.
 - Integration test against the mock ERP (`docker compose up -d`, or `uvicorn` on `mock_erp/app.py`)
   for each call.
 - After a full sample run, `actions.log` in the ERP contains only `create_draft` entries.
+
+## Notes
+- Both an `ErpClient` class and the module-level functions of the interface (shared client built from
+  settings; `set_client()` for tests and the runner).
+- `vendors`, `purchase_orders` and `bills` raise `ErpError` on failure (never return `[]` on error, which
+  would read as "unknown vendor" or "no duplicate").
+- Deviation: `check_iban` is a POST but read-only, so it is retried like the GETs.
+- `create_draft` validates the payload before sending (vendor id, move type, `source_email` pattern,
+  number, date, currency, lines), is never retried, reads the vendor's bills for that number before
+  posting, and on a timeout, dropped connection or 5xx looks for a new draft for that vendor and number
+  (the mock's bill records carry no `source_email`; it is checked when present).
+- Redirects are not followed and `trust_env=False` (the token never goes through an env proxy).
+- The forbidden-path test is `tests/test_forbidden_paths.py`. The acceptance item "after a full sample
+  run, actions.log contains only create_draft" needs T14/T15; `eval/score.py --erp-log` checks it.

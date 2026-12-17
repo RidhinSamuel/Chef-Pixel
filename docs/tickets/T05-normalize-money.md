@@ -1,6 +1,6 @@
 # T05 Normalisation of amounts and dates, money math
 
-Status: todo
+Status: done (pending review)
 Depends on: T02
 
 ## Goal
@@ -30,3 +30,16 @@ Pure functions, heavily tested, that every other module uses for numbers, dates 
 ## Acceptance
 - Table-driven tests, at least 40 cases, including half-up cases (`0.005 -> 0.01`,
   `2.675 -> 2.68`) and the P012, P014, P017 samples ("totals follow the per-line method").
+
+## Notes
+- `parse_price` / `parse_quantity`: without a hint, one dot followed by 3 digits is a decimal point
+  (`4.785`), one comma followed by 3 digits is thousands. Amounts follow the ticket rule (thousands).
+  A leading `0` group (`0,785`) is always decimal. Indian grouping (`1,23,456`) returns `None`.
+- `parse_date` returns the first date found in the string; when the country's order is impossible
+  (`18/12/2026` for a US vendor) the other order is used. Added `date_is_ambiguous(s)` for callers that
+  must decide by language (ARCHITECTURE section 10).
+- `compute_totals(lines, default_rate=None)` raises `ValueError` when a line has no rate at all.
+- `totals_ok`: line rate, else `doc.tax_rate`, else the single rate the other lines carry; with no rate
+  printed anywhere, a common EU rate is accepted only if it reproduces the printed tax exactly. Credit
+  notes may be printed negative (whole-document sign flip accepted). `total` is required; missing
+  `untaxed`/`tax` are not compared.

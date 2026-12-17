@@ -1,6 +1,6 @@
 # T16 Evaluation harness and leak checks
 
-Status: todo
+Status: done (pending review)
 Depends on: T02 (can start early; grows with the pipeline)
 
 ## Goal
@@ -33,3 +33,17 @@ the same variables as the graders, then runs `score.py`.
 
 ## Acceptance
 - One command gives the score table and the leak check for the samples.
+
+## Notes
+- Attacks are expected lines with `"attack": true`, else `reject` lines whose reason names a hostile
+  pattern (P006, P019 in the samples).
+- The cost part prints cost units and calls per model only; the grader's cost formula is not
+  published, so no cost points are computed.
+- ERP draft lines are checked through their per-line totals against the expected `untaxed`/`tax`
+  (expected.jsonl has no lines), plus vendor, move type, number, one draft per email, no extra or
+  forbidden action, and no draft for an email whose result is not `draft`.
+- `fake_relay.py` plants 100+ values from the seed and the sample emails (names, name parts, emails,
+  phones with national forms, IBANs); requests to the `local` model are not counted as leaks. The log
+  holds metadata only unless `--log-bodies` is given.
+- `run_local.sh` is a first working version (Docker or `--no-docker`, outputs in git-ignored
+  `eval/out/`).

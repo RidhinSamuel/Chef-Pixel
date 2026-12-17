@@ -1,6 +1,6 @@
 # T02 Config and shared data models
 
-Status: todo
+Status: done (pending review)
 Depends on: T01
 
 ## Goal
@@ -38,3 +38,14 @@ Missing model variables must not crash: the matching tiers are just disabled.
 ## Acceptance
 - `Result.to_json_line()` output validates against `schema/result.schema.json` (test with
   `jsonschema`, dev dependency) for a draft, a review and a reject example.
+
+## Notes
+- Added fields (with defaults): `Email.errors`, `ExtractedDoc.tax_rate` (single printed rate used by
+  `money.totals_ok`). Every field of `Email`, `Document`, `ExtractedDoc`, `SecuritySignals` after the
+  first ones has a default.
+- `Result.to_dict()` added. `to_json_line()` never raises: an unknown decision becomes `review`, an
+  unknown doc type `other`, bad values become `null`, `bill_id` is dropped unless the decision is
+  `draft`, confidence is clamped, the reason is one line of at most 400 characters.
+- `config`: `load_settings(env)`, `get_settings()` (read once), `reset_settings()` for tests,
+  `Settings.redacted()`, and `*_enabled` / `cloud_provider` properties. Malformed tunables fall back to
+  their defaults; secrets are kept out of `repr`.

@@ -1,6 +1,6 @@
 # T03 Email ingestion
 
-Status: todo
+Status: done (pending review)
 Depends on: T02
 
 ## Goal
@@ -30,3 +30,14 @@ Turn every `.eml` under `INBOX_DIR/<client>/` into an `Email`, robustly.
 - All 20 samples parse; P015 has its invoice in `text_body`; others have one PDF attachment.
 - Tests for: HTML-only email with a hidden div, a forwarded email with an attachment inside,
   a broken charset.
+
+## Notes
+- `Email.date` is the raw Date header; `reply_to` and `to` are comma-separated lower-case addresses.
+- Forwarded emails: a `---------- Forwarded message ----------` block (From/Date/Subject/To) is added
+  to `text_body` before the inner body, and `headers["Forwarded-From"]` holds the first inner sender.
+  Base64-encoded `message/rfc822` parts are decoded too.
+- Hidden HTML also collects comments, `<title>`/`<script>`/`<noscript>`/`<template>` text, CSS
+  `content:"..."` strings, `<meta name content>`, `<img alt>`, `<input type=hidden value>`, and elements
+  hidden by simple `<style>` class/id/tag rules, off-screen positioning, same colour as background.
+- Size caps: 40 MB per email, 300 MIME parts, 50 attachments, 25 MB per attachment, 1 M characters per
+  body kind; anything cut is noted in `Email.errors`. Attachment names cannot contain `/` or `\`.
