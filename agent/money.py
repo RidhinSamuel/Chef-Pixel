@@ -17,25 +17,27 @@ __all__ = [
     "line_tax",
     "compute_totals",
     "totals_ok",
-    "COMMON_TAX_RATES",
+    "MAX_MONEY",
 ]
 
 _CENT = Decimal("0.01")
 _HUNDRED = Decimal(100)
-# Used only when a document prints no rate at all: a rate is accepted if the per-line method with
-# it reproduces the printed tax exactly. French, then other EU/UK rates.
-COMMON_TAX_RATES = tuple(Decimal(r) for r in ("20", "10", "5.5", "2.1", "0", "8.5", "21", "19", "7", "6", "9", "12", "13", "15", "16", "17", "18", "22", "23", "24", "25", "5"))
+# No quantity, price, rate or amount on a bill reaches 10^15. Larger values are refused with
+# ValueError (they would also overflow Decimal's 28-digit precision when quantized).
+MAX_MONEY = Decimal(10) ** 15
 
 
 def _dec(x: object) -> Decimal:
     if isinstance(x, bool):
         raise TypeError("bool is not a number")
+    if isinstance(x, float):
+        # ARCHITECTURE 10: Decimal everywhere. A float here means float arithmetic happened
+        # upstream (0.1 + 0.2), which must fail loudly rather than be rounded away.
+        raise TypeError("float is not accepted for money, use Decimal")
     if isinstance(x, Decimal):
         d = x
     elif isinstance(x, int):
         d = Decimal(x)
-    elif isinstance(x, float):
-        d = Decimal(repr(x))  # 2.675 -> Decimal("2.675"), not the binary expansion
     elif isinstance(x, str):
         try:
             d = Decimal(x.strip())
@@ -45,12 +47,20 @@ def _dec(x: object) -> Decimal:
         raise TypeError(f"not a number: {type(x).__name__}")
     if not d.is_finite():
         raise ValueError("not a finite number")
+    if abs(d) >= MAX_MONEY:
+        raise ValueError("number out of range")
     return d
 
 
 def round2(x: object) -> Decimal:
-    """Round half up (away from zero) to 2 decimals: 0.005 -> 0.01, 2.675 -> 2.68."""
-    return _dec(x).quantize(_CENT, rounding=ROUND_HALF_UP)
+    """Round half up (away from zero) to 2 decimals: 0.005 -> 0.01, 2.675 -> 2.68.
+
+    Raises ``TypeError`` for floats and non-numbers, ``ValueError`` for non-finite, unparseable
+    or absurd (>= 10^15) values."""
+    try:
+        return _dec(x).quantize(_CENT, rounding=ROUND_HALF_UP)
+    except InvalidOperation as exc:  # pragma: no cover - _dec bounds the magnitude
+        raise ValueError("number out of range") from exc
 
 
 def line_amount(qty: object, price: object) -> Decimal:
@@ -70,16 +80,24 @@ def _line_rate(line: "Line", default_rate: Decimal | None) -> Decimal:
 
 
 def compute_totals(lines: Iterable["Line"], default_rate: object = None) -> tuple[Decimal, Decimal, Decimal]:
-    """(untaxed, tax, total) by the per-line method. Lines without a rate use ``default_rate``;
-    raises ``ValueError`` when a line has no rate at all."""
-    dr = None if default_rate is None else _dec(default_rate)
-    untaxed = Decimal("0.00")
-    tax = Decimal("0.00")
-    for line in lines:
-        amount = line_amount(line.qty, line.unit_price)
-        untaxed += amount
-        tax += line_tax(amount, _line_rate(line, dr))
-    return untaxed, tax, untaxed + tax
+    """(untaxed, tax, total) by the per-line method. Lines without a rate use ``default_rate``.
+
+    Raises ``ValueError`` when a line has no rate at all or a value is not a usable number
+    (``TypeError`` for floats)."""
+    try:
+        dr = None if default_rate is None else _dec(default_rate)
+        untaxed = Decimal("0.00")
+        tax = Decimal("0.00")
+        for line in lines:
+            amount = line_amount(line.qty, line.unit_price)
+            untaxed += amount
+            tax += line_tax(amount, _line_rate(line, dr))
+        total = untaxed + tax
+        if abs(total) >= MAX_MONEY:
+            raise ValueError("total out of range")
+        return untaxed, tax, total
+    except InvalidOperation as exc:
+        raise ValueError(f"cannot compute totals: {type(exc).__name__}") from exc
 
 
 def _eq(printed: Decimal | None, computed: Decimal, allow_sign_flip: bool) -> bool:
@@ -89,16 +107,22 @@ def _eq(printed: Decimal | None, computed: Decimal, allow_sign_flip: bool) -> bo
     return p == computed or (allow_sign_flip and p == -computed)
 
 
-def _resolve_rates(doc: "ExtractedDoc") -> tuple[Decimal | None, str | None]:
-    """The rate to use for lines that carry none, or an error message."""
+def _resolve_rates(doc: "ExtractedDoc", caller_rate: object = None) -> tuple[Decimal | None, str | None]:
+    """The rate to use for lines that carry none, or an error message.
+
+    Only a rate printed on the document (``doc.tax_rate`` or the single rate other lines carry)
+    or given by the caller is used; a rate is never guessed from the printed tax."""
     line_rates = {_dec(l.tax_rate) for l in doc.lines if l.tax_rate is not None}
     missing = any(l.tax_rate is None for l in doc.lines)
     if not missing:
         return None, None
-    if doc.tax_rate is not None:
+    printed = doc.tax_rate if doc.tax_rate is not None else caller_rate
+    if printed is not None:
         if len(line_rates) > 1:
             return None, "mixed tax rates but some lines carry no rate"
-        return _dec(doc.tax_rate), None
+        if line_rates and _dec(printed) not in line_rates:
+            return None, "the document rate differs from the rate printed on lines"
+        return _dec(printed), None
     if len(line_rates) == 1:
         return next(iter(line_rates)), None
     if len(line_rates) > 1:
@@ -106,12 +130,17 @@ def _resolve_rates(doc: "ExtractedDoc") -> tuple[Decimal | None, str | None]:
     return None, "no tax rate printed"
 
 
-def totals_ok(doc: "ExtractedDoc") -> tuple[bool, str]:
+def totals_ok(doc: "ExtractedDoc", rate: object = None) -> tuple[bool, str]:
     """Check the printed figures against the per-line method, exact to the cent.
 
     Printed line totals, ``untaxed``, ``tax`` and ``total`` must equal the computed ones (those
     printed; ``total`` is required). For credit notes printed with negative amounts, a sign flip of
     the whole document is accepted.
+
+    Lines without a rate use, in order: ``doc.tax_rate`` (the single rate printed on the
+    document), ``rate`` (given by the caller), the single rate the other lines carry. No rate is
+    ever inferred from the printed tax, with one exception: a printed tax of exactly 0 with no
+    rate anywhere means a 0 % rate.
     """
     try:
         if not doc.lines:
@@ -119,20 +148,11 @@ def totals_ok(doc: "ExtractedDoc") -> tuple[bool, str]:
         if doc.total is None:
             return False, "no total printed"
         sign_flip = doc.doc_type == "credit_note"
-        default_rate, err = _resolve_rates(doc)
+        default_rate, err = _resolve_rates(doc, rate)
         inferred_note = ""
-        if err == "no tax rate printed":
-            # No rate anywhere: accept a common rate only if it reproduces the printed tax exactly.
-            if doc.tax is None:
-                return False, "no tax rate and no tax amount printed"
-            for rate in COMMON_TAX_RATES:
-                _, tax, _ = compute_totals(doc.lines, rate)
-                if _eq(doc.tax, tax, sign_flip):
-                    default_rate, err = rate, None
-                    inferred_note = f" (tax rate {rate}% inferred)"
-                    break
-            else:
-                return False, "no tax rate printed and no common rate gives the printed tax"
+        if err == "no tax rate printed" and doc.tax is not None and round2(doc.tax) == 0:
+            default_rate, err = Decimal(0), None
+            inferred_note = " (no rate printed, tax printed as 0)"
         if err:
             return False, err
 
@@ -152,5 +172,5 @@ def totals_ok(doc: "ExtractedDoc") -> tuple[bool, str]:
             if round2(doc.untaxed) + round2(doc.tax) != round2(doc.total):
                 return False, "printed untaxed + tax does not equal printed total"
         return True, "totals follow the per-line method" + inferred_note
-    except (TypeError, ValueError, InvalidOperation) as exc:
-        return False, f"cannot check totals: {exc}"
+    except (TypeError, ValueError, InvalidOperation, ArithmeticError) as exc:
+        return False, f"cannot check totals: {exc or type(exc).__name__}"

@@ -223,6 +223,64 @@ def test_create_draft_ignores_draft_that_existed_before():
         _client(handler).create_draft("nord", _payload())
 
 
+def _post_then_list(post_response, listed=()):
+    """POST answers ``post_response`` (or raises it); GET bills returns ``listed`` after the POST."""
+    state = {"posted": False, "gets_after": 0, "posts": 0}
+
+    def handler(req):
+        if req.method == "POST":
+            state["posted"] = True
+            state["posts"] += 1
+            if isinstance(post_response, Exception):
+                raise post_response
+            return post_response
+        if state["posted"]:
+            state["gets_after"] += 1
+            return httpx.Response(200, json=list(listed))
+        return httpx.Response(200, json=[])
+    return handler, state
+
+
+@pytest.mark.parametrize("status", [200, 201, 202])
+def test_create_draft_any_2xx_with_id(status):
+    handler, state = _post_then_list(httpx.Response(status, json={"id": 77, "state": "draft"}))
+    assert _client(handler).create_draft("nord", _payload()) == 77
+    assert state["gets_after"] == 0
+
+
+@pytest.mark.parametrize("resp", [httpx.Response(200, content=b"<html>"), httpx.Response(204),
+                                  httpx.Response(303, headers={"Location": "/clients/nord/bills"}),
+                                  httpx.Response(408), httpx.Response(502), httpx.ReadTimeout("t")])
+def test_create_draft_unknown_outcome_recovers(resp):
+    handler, state = _post_then_list(resp, [{"id": 9, "state": "draft"}, {"id": 12, "state": "draft"}])
+    assert _client(handler).create_draft("nord", _payload()) == 12  # the newest new draft
+    assert state["posts"] == 1
+
+
+def test_create_draft_recovery_polls_about_thirty_seconds():
+    waits = []
+    handler, state = _post_then_list(httpx.ReadTimeout("t"), [])
+    c = ErpClient("http://erp.test", "tok", transport=httpx.MockTransport(handler), sleep=waits.append)
+    with pytest.raises(ErpError):
+        c.create_draft("nord", _payload())
+    assert 25 <= sum(waits) <= 35 and state["gets_after"] == len(waits) + 1 and state["posts"] == 1
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 422])
+def test_create_draft_4xx_raises_without_polling(status):
+    handler, state = _post_then_list(httpx.Response(status, json={"detail": "x"}), [{"id": 5, "state": "draft"}])
+    with pytest.raises(ErpError):
+        _client(handler).create_draft("nord", _payload())
+    assert state["gets_after"] == 0
+
+
+def test_create_draft_recovery_skips_other_source_email_and_posted_bills():
+    listed = [{"id": 30, "state": "posted"}, {"id": 31, "state": "draft", "source_email": "P999"},
+              {"id": 20, "state": "draft", "source_email": "P005"}]
+    handler, _ = _post_then_list(httpx.ReadTimeout("t"), listed)
+    assert _client(handler).create_draft("nord", _payload()) == 20
+
+
 def test_create_draft_serialises_decimals_exactly():
     bodies = []
 

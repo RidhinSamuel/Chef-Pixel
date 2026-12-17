@@ -45,3 +45,10 @@ such benign phrases.
 ## Acceptance
 - P006 (bank change) and P019 (hidden instruction) are flagged; no other sample is flagged.
 - T17's synthetic attacks are all flagged; the benign phrase list never is.
+
+## Notes (from the phase 1 review)
+- `Email.invisible_chars` is True when zero-width / invisible characters were found (and removed)
+  anywhere in the email; use it as a hidden-content signal. Text from other sources (PDF text, OCR,
+  metadata) must go through `agent.normalize.strip_invisible()` before keyword checks.
+- `html_hidden_text` may hold over-matched text (CSS rules applied on their last compound when the
+  precise check budget runs out), and text of HTML beyond the 4 M character analysis cap.

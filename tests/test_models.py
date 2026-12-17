@@ -163,3 +163,27 @@ def test_expected_samples_roundtrip_through_result():
         got = _valid(r.to_json_line())
         for k, v in exp.items():
             assert got[k] == v, (exp["id"], k)
+
+
+# --- review rework ---------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bad", ["F\u20281", "F\u20291", "F\x851", "F\x1c1"])
+def test_result_line_is_one_physical_line(bad):
+    line = Result(id="X", client="nord", decision="review", doc_type="invoice", reason=f"r{bad}",
+                  invoice_number=bad, po=bad).to_json_line()
+    assert line.isascii() and len(line.splitlines()) == 1
+    obj = json.loads(line)
+    assert obj["invoice_number"] == bad and "\u2028" not in obj["reason"]
+
+
+def test_result_unknown_client_is_schema_valid_and_noted():
+    obj = _valid(Result(id="X", client="est", decision="review", doc_type="other", reason="r").to_json_line())
+    assert obj["client"] in ("nord", "sud", "ouest") and "Unknown company folder" in obj["reason"]
+    assert json.loads(Result(id="X", client=" Sud ", decision="review", doc_type="other",
+                             reason="r").to_json_line())["client"] == "sud"
+
+
+@pytest.mark.parametrize("v", [Decimal("1E+30"), 1e30, Decimal("-1E+15")])
+def test_result_absurd_amount_is_null(v):
+    line = Result(id="X", client="nord", decision="review", doc_type="invoice", reason="r", total=v).to_json_line()
+    assert _valid(line)["total"] is None

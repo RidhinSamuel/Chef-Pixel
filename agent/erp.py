@@ -41,6 +41,10 @@ TIMEOUT_SECONDS = 20.0
 GET_RETRIES = 2
 RETRY_BACKOFF = (0.5, 1.5)
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
+# After an unknown create_draft outcome: waits between reads of the bills (about 30 s in all; the
+# first read is immediate). A late commit on the ERP side is still found.
+RECOVERY_WAITS = (0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 8.0)
+RECOVERY_SECONDS = sum(RECOVERY_WAITS)
 
 _SEG = r"[A-Za-z0-9_-]{1,64}"
 _ID = r"[0-9]{1,12}"
@@ -240,10 +244,14 @@ class ErpClient:
             return None
 
     def create_draft(self, client: str, payload: dict[str, Any]) -> int:
-        """Create one draft bill and return its id. Never retried automatically.
+        """Create one draft bill and return its id. Never sent twice.
 
-        On a timeout or a dropped connection the request may have reached the ERP, so the bills of
-        that vendor and number are read back: a new draft there is ours. Raises on failure."""
+        Any 2xx with a readable ``id`` is a success. When the outcome is unknown (timeout, dropped
+        connection, 3xx, 408, 5xx, or a 2xx whose body cannot be read) the request may have
+        created the draft, so the bills of that vendor and number are polled for up to
+        ``RECOVERY_SECONDS``: a new draft there is ours. Reporting ``review`` while our draft
+        exists is an automatic zero, so the bias is towards claiming. Raises ``ErpError`` when no
+        draft can be found (and on 4xx, where the ERP refused the request)."""
         c = _client_seg(client)
         body = _validate_draft(payload)
         vid, number = body["vendor_id"], body["invoice_number"]
@@ -254,35 +262,48 @@ class ErpClient:
         try:
             resp = self._send("POST", f"/clients/{quote(c)}/bills", body=body, retry=False)
         except (_ErpTimeout, _ErpTransport) as exc:
-            found = self._recover_draft(c, vid, number, body["source_email"], before)
-            if found is not None:
-                log.warning("create_draft: %s, draft %d found after the error", type(exc).__name__, found)
-                return found
-            raise ErpError(f"create_draft failed and no draft was found: {exc}") from exc
-        if resp.status_code >= 500:
-            # The ERP may have stored the draft before failing: look before declaring failure.
-            found = self._recover_draft(c, vid, number, body["source_email"], before)
-            if found is not None:
-                log.warning("create_draft: HTTP %d, draft %d found after the error", resp.status_code, found)
-                return found
-        if resp.status_code != 200:
-            raise ErpError(f"create_draft: HTTP {resp.status_code}")
-        data = self._json(resp, "create_draft")
-        bill_id = data.get("id") if isinstance(data, dict) else None
-        if isinstance(bill_id, bool) or not isinstance(bill_id, int):
-            raise ErpError("create_draft: no bill id in the answer")
-        return bill_id
+            return self._recover_or_raise(c, vid, number, body["source_email"], before, type(exc).__name__)
+        status = resp.status_code
+        if 200 <= status < 300:
+            bill_id = _bill_id_from(resp)
+            if bill_id is not None:
+                return bill_id
+            return self._recover_or_raise(c, vid, number, body["source_email"], before,
+                                          f"HTTP {status} without a readable bill id")
+        if 300 <= status < 400 or status == 408 or status >= 500:
+            return self._recover_or_raise(c, vid, number, body["source_email"], before, f"HTTP {status}")
+        raise ErpError(f"create_draft: HTTP {status}")
+
+    def _recover_or_raise(self, client: str, vendor_id: int, number: str, source_email: str,
+                          before: set[Any] | None, what: str) -> int:
+        found = self._recover_draft(client, vendor_id, number, source_email, before)
+        if found is not None:
+            log.warning("create_draft: %s, draft %d found afterwards", what, found)
+            return found
+        raise ErpError(f"create_draft: {what}, and no new draft was found")
 
     def _recover_draft(self, client: str, vendor_id: int, number: str, source_email: str,
                        before: set[Any] | None) -> int | None:
-        for _ in range(2):
+        """Poll the bills of (vendor, number) for a new draft, about ``RECOVERY_SECONDS`` in all.
+
+        A candidate is a draft not seen before the POST (when the pre-read worked) whose
+        ``source_email``, when the ERP returns it, is ours. Several candidates: the newest
+        (highest id) is claimed."""
+        for wait in (0.0,) + RECOVERY_WAITS:
+            if wait:
+                self._sleep(wait)
             try:
-                rows = self.bills(client, vendor_id, number)
+                data = self._json(self._send("GET", f"/clients/{quote(client)}/bills",
+                                             params={"vendor_id": vendor_id, "number": number},
+                                             retry=False), "bills")
             except ErpError:
-                self._sleep(RETRY_BACKOFF[0])
+                continue
+            if not isinstance(data, list):
                 continue
             candidates = []
-            for b in rows:
+            for b in data:
+                if not isinstance(b, dict):
+                    continue
                 bid = b.get("id")
                 if isinstance(bid, bool) or not isinstance(bid, int):
                     continue
@@ -293,10 +314,22 @@ class ErpClient:
                 if before is not None and bid in before:
                     continue
                 candidates.append(bid)
-            if before is None and len(candidates) > 1:
-                return None  # cannot tell which one is ours
-            return max(candidates) if candidates else None
+            if candidates:
+                return max(candidates)
         return None
+
+
+def _bill_id_from(resp: httpx.Response) -> int | None:
+    if len(resp.content) > MAX_RESPONSE_BYTES:
+        return None
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+    bill_id = data.get("id") if isinstance(data, dict) else None
+    if isinstance(bill_id, bool) or not isinstance(bill_id, int) or bill_id < 0:
+        return None
+    return bill_id
 
 
 class _ErpTimeout(ErpError):

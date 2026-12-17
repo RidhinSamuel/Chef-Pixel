@@ -82,7 +82,7 @@ def test_parse_amount_non_strings(value, expected):
     ("4.785", None, D("4.785")),
     ("6.175", None, D("6.175")),
     ("185.0", None, D("185.0")),
-    ("17,835", None, D("17835")),
+    ("17,835", None, None),  # ambiguous without a hint (review: French decimal comma)
     ("17,835", "fr", D("17.835")),
     ("1,235", "en", D("1235")),
     ("0.5", None, D("0.5")),
@@ -206,3 +206,44 @@ def test_date_and_currency_hostile_inputs_fast(s):
     date_is_ambiguous(s)
     detect_currency(s)
     assert time.perf_counter() - t < 1.0
+
+
+# --- review rework: invisible characters, glued currency codes, ambiguous prices ----------------
+
+def test_strip_invisible_and_flag():
+    from agent.normalize import has_invisible, strip_invisible
+    s = "app\u200broved\u00ad che\u2060ck \ufeff1\u200d234 \u202eabc\U000e0041"
+    assert strip_invisible(s) == "approved check 1234 abc"
+    assert has_invisible(s) and not has_invisible("plain é text")
+    assert strip_invisible("") == "" and not has_invisible("")
+
+
+@pytest.mark.parametrize("s,want", [("EUR1,212.50", "1212.50"), ("1 212,50EUR", "1212.50"), ("USD1,145.00", "1145.00"),
+                                    ("1\u200b234,50", "1234.50"), ("EUROS 12,00", "12.00")])
+def test_amount_with_glued_code_or_invisible_chars(s, want):
+    assert parse_amount(s) == D(want)
+
+
+def test_glued_letters_are_not_a_currency():
+    assert parse_amount("XEUR12") is None and parse_amount("12EURO5") is None
+
+
+def test_price_comma_three_digits_needs_a_hint():
+    assert parse_price("17,835") is None
+    assert parse_price("17,835", "fr") == D("17.835") and parse_price("17,835", "en") == D("17835")
+    assert parse_price("4.785") == D("4.785") and parse_amount("17,835") == D("17835")
+
+
+@pytest.mark.parametrize("s,want", [("2 mars 26", date(2026, 3, 2)), ("20 Dec 26", date(2026, 12, 20)),
+                                    ("le 2 mars 2026", date(2026, 3, 2))])
+def test_month_name_with_two_digit_year(s, want):
+    assert parse_date(s) == want
+
+
+def test_month_name_followed_by_a_time_is_not_a_year():
+    assert parse_date("15 mai 12h30") is None
+
+
+@pytest.mark.parametrize("v", [D("1E+15"), D("1E+30"), 1e30, D("123456789012345678901234567.5")])
+def test_fmt_amount_absurd_values_give_none(v):
+    assert fmt_amount(v) is None

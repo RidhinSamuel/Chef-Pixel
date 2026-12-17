@@ -49,3 +49,16 @@ Missing model variables must not crash: the matching tiers are just disabled.
 - `config`: `load_settings(env)`, `get_settings()` (read once), `reset_settings()` for tests,
   `Settings.redacted()`, and `*_enabled` / `cloud_provider` properties. Malformed tunables fall back to
   their defaults; secrets are kept out of `repr`.
+
+### Rework after the phase 1 review (findings 7, 8, 17)
+- `to_json_line()` writes with `ensure_ascii=True`: U+2028, U+2029, U+0085 and every other non-ASCII
+  character are `\uXXXX` escapes, so a line can never be split by `str.splitlines()`. The reason also
+  has line separators and invisible characters removed; other strings are capped at 200 characters.
+- Absurd amounts (10^15 and above, or beyond Decimal precision) become `null` instead of raising.
+- `Email.invisible_chars` added (T03 sets it; a hidden-content signal for T10).
+- Client enum: `canonical_client()` maps `Nord`/` NORD ` to `nord`. A folder that is not one of the
+  three companies is still processed (T03), but the line must stay schema-valid: `to_dict()` writes
+  `client: "nord"` (FALLBACK_CLIENT) and starts the reason with "Unknown company folder, ...".
+  Such an email can only be `review`/`reject` in practice (the ERP has no such company).
+- For T14: `Result` keeps a `draft` with `bill_id=None` as `draft`; T14 must not write that (a draft
+  decision needs the id returned by `erp.create_draft`; if creation failed the decision is `review`).

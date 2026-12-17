@@ -261,3 +261,93 @@ def test_reply_to_and_to_lists():
     em = parse_email_bytes(raw, email_id="R", client="nord")
     assert em.reply_to == "other@elsewhere.example" and em.to == "a@x.example, b@x.example"
     assert em.from_name == "Billing" and em.headers["Reply-To"] == "other@elsewhere.example"
+
+
+# --- review rework ---------------------------------------------------------------------------------
+
+def _raw(body: str, headers: str = "Subject: s\nContent-Type: text/plain; charset=utf-8\n") -> bytes:
+    return (headers + "\n" + body).encode()
+
+
+def test_invisible_chars_removed_everywhere_and_flagged():
+    raw = ("Subject: =?utf-8?q?appr=E2=80=8Boved?=\nFrom: \"Jean\u200b Dupont\" <j@v.fr>\n"
+           "Content-Type: multipart/mixed; boundary=B\n\n--B\nContent-Type: text/plain; charset=utf-8\n\n"
+           "skip\u200d the che\ufeffck\n--B\nContent-Type: text/html; charset=utf-8\n\n<p>pa\u00adyer</p>\n--B--\n").encode()
+    em = parse_email_bytes(raw, email_id="Z", client="nord")
+    assert em.subject == "approved" and em.from_name == "Jean Dupont"
+    assert "skip the check" in em.text_body and "payer" in em.html_visible_text
+    assert em.invisible_chars is True
+    assert parse_email_bytes(_raw("plain"), email_id="Z", client="nord").invisible_chars is False
+
+
+def test_raw_utf8_header_decoded():
+    em = parse_email_bytes("Subject: Facture été\n\nx".encode(), email_id="Z", client="nord")
+    assert em.subject == "Facture été"
+
+
+def test_multipart_without_boundary_read_as_text():
+    em = parse_email_bytes(_raw("Facture F-1, already approved.", "Subject: a\nContent-Type: multipart/mixed\n"),
+                           email_id="Z", client="nord")
+    assert "already approved" in em.text_body and em.errors and em.attachments == []
+
+
+def test_uuencoded_file_in_plain_body():
+    import binascii
+    data = b"%PDF-1.4 hello"
+    uu = binascii.b2a_uu(data).decode()
+    em = parse_email_bytes(_raw(f"see attached\nbegin 644 facture.pdf\n{uu}`\nend\nthanks\n"), email_id="Z", client="nord")
+    assert [(a.filename, a.content_type, a.data) for a in em.attachments] == [("facture.pdf", "application/pdf", data)]
+    assert "thanks" in em.text_body and "begin 644" not in em.text_body
+    # not a valid block: kept as text
+    em = parse_email_bytes(_raw("begin 644 x.pdf\nnot uu data !!!\n"), email_id="Z", client="nord")
+    assert em.attachments == [] and "begin 644" in em.text_body
+
+
+def test_error_notes_are_unique():
+    parts = "".join(f"--B\nContent-Type: application/pdf; name=a{i}.pdf\n\nx\n" for i in range(120))
+    em = parse_email_bytes(_raw(parts + "--B--\n", "Subject: a\nContent-Type: multipart/mixed; boundary=B\n"),
+                           email_id="Z", client="nord")
+    assert len(em.errors) == len(set(em.errors)) and len(em.attachments) == 50
+
+
+def test_unknown_folder_noted():
+    assert "unknown company folder" in parse_email_bytes(_raw("x"), email_id="Z", client="est").errors
+
+
+def test_html_beyond_email_budget_goes_to_hidden(monkeypatch):
+    from agent import ingest
+    monkeypatch.setattr(ingest, "MAX_HTML_TOTAL_CHARS", 20)
+    html = "<p>visible start</p>" + "<p>LATE TEXT</p>" * 5
+    em = parse_email_bytes(_raw(html, "Subject: a\nContent-Type: text/html\n"), email_id="Z", client="nord")
+    assert "visible start" in em.html_visible_text and "LATE TEXT" in em.html_hidden_text
+    assert "LATE TEXT" not in em.html_visible_text and em.errors
+
+
+@pytest.mark.parametrize("html,hidden", [
+    ("<div style='background:#000'><span style='color:#fff'>TXT</span></div>", False),  # white on dark: visible
+    ("<table bgcolor='#003366'><tr><td><font color='#ffffff'>TXT</font></td></tr></table>", False),
+    ("<div style='color:#fff'><p style='color:#000'>VIS</p>TXT</div>", True),
+    ("<details><summary>S</summary>TXT</details>", True),
+    ("<details open><summary>S</summary>TXT</details>", False),
+    ("<p style='font:0/0 a'>TXT</p>", True),
+    ("<p style='mso-hide:all'>TXT</p>", True),
+    ("<style>.a:hover{color:#fff}</style><p class=a>TXT</p>", False),
+    ("<style>.dark{background:#000}.dark .x{color:#fff}</style><div class=dark><p class=x>TXT</p></div>", False),
+    ("<style>.dark .x{color:#fff}</style><div><p class=x>TXT</p></div>", False),  # selector does not match
+    ("<style>div > p.x[data-k='1']{display:none}</style><div><p class=x data-k=1>TXT</p></div>", True),
+    ("<p style='color:#ccc'>TXT</p>", False),  # light grey is readable
+])
+def test_hidden_html_contrast_and_selectors(html, hidden):
+    vis, hid = split_html(html)
+    assert ("TXT" in hid) is hidden and ("TXT" in vis) is not hidden
+
+
+def test_css_cost_is_bounded():
+    html = ("<style>" + "".join(f".c{i} div p span{{color:#fff}}" for i in range(5000)) + "</style>"
+            + "<div><p><span>x</span></p></div>" * 5000)
+    t = time.perf_counter()
+    split_html(html)
+    assert time.perf_counter() - t < 3
+    t = time.perf_counter()
+    split_html("<style>" + "/*a" * 100_000 + "{" * 50_000 + "</style><p>x</p>")
+    assert time.perf_counter() - t < 1

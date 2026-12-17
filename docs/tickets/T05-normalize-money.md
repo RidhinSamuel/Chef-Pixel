@@ -43,3 +43,24 @@ Pure functions, heavily tested, that every other module uses for numbers, dates 
   printed anywhere, a common EU rate is accepted only if it reproduces the printed tax exactly. Credit
   notes may be printed negative (whole-document sign flip accepted). `total` is required; missing
   `untaxed`/`tax` are not compared.
+
+### Rework after the phase 1 review (findings 12, 13, 14, price deviation)
+- Currency codes glued to the number are accepted (`EUR1,212.50`, `1212.50EUR`); letters glued to a
+  code are not (`XEUR12` gives None). Zero-width characters inside numbers are removed.
+- `parse_price` / `parse_quantity`: with no hint, a comma followed by exactly 3 digits (`17,835`)
+  now returns `None` (ambiguous: 17.835 for a French vendor, 17835 for an English one); with
+  `hint="fr"` the comma is the decimal separator. T06/T09 must pass the document's hint. A dot
+  followed by 3 digits (`4.785`) is still a decimal. Amounts keep the ticket rule (thousands).
+  The tester's `test_parse_price_no_hint_comma_three_digits_is_thousands` documents the old
+  behaviour and now fails on purpose (contested; left for the tester to re-judge).
+- Month names with a 2-digit year: `2 mars 26`, `20 Dec 26` (not when followed by a time: `12h30`).
+- `fmt_amount` returns `None` for values of 10^15 and above (never raises).
+- `money`: floats raise `TypeError` (Decimal only); values of 10^15 and above, NaN and unusable
+  numbers raise `ValueError`, never `InvalidOperation`.
+- `totals_ok(doc, rate=None)`: no rate is inferred from the printed tax any more (the 22-rate search
+  is gone). Lines without a rate use `doc.tax_rate` (the single rate printed), else `rate` (given by
+  the caller, e.g. the vendor country's standard rate), else the single rate the other lines carry.
+  One exception: a printed tax of exactly 0 with no rate anywhere is read as 0 %. A document rate
+  that differs from a rate printed on lines is an error.
+- Shared helper `strip_invisible()` / `has_invisible()` / `INVISIBLE_CHARS` for every module that
+  produces text.

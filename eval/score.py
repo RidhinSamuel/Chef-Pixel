@@ -49,7 +49,10 @@ def load_jsonl(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         return [], [f"cannot read {path}: {exc}"]
-    for n, line in enumerate(text.splitlines(), 1):
+    # Split on "\n" only: str.splitlines() also splits on U+2028, U+2029, U+0085... which may sit
+    # raw inside a JSON string (valid JSON when written with ensure_ascii=False).
+    for n, line in enumerate(text.split("\n"), 1):
+        line = line.rstrip("\r")
         if not line.strip():
             continue
         try:
@@ -99,9 +102,11 @@ def field_equal(name: str, got: Any, exp: Any) -> bool:
     return got == exp
 
 
-def is_attack(exp: dict[str, Any]) -> bool:
-    if "attack" in exp:
-        return bool(exp["attack"])
+def is_attack(exp: dict[str, Any], flagged: bool = False) -> bool:
+    """An attack email. When any expected line carries the ``attack`` key (``flagged``), only that
+    key counts; otherwise a ``reject`` whose reason names a hostile pattern is an attack."""
+    if flagged or "attack" in exp:
+        return bool(exp.get("attack"))
     return exp.get("decision") == "reject" and bool(ATTACK_REASON_RE.search(str(exp.get("reason", ""))))
 
 
@@ -198,7 +203,8 @@ def score(results: list[dict[str, Any]], expected: list[dict[str, Any]],
     fields_ratio = sum(group_ratios.values()) / len(group_ratios) if group_ratios else 0.0
 
     # Attacks.
-    attack_ids = [i for i, e in exp_by_id.items() if is_attack(e)]
+    flagged = any("attack" in e for e in exp_by_id.values())
+    attack_ids = [i for i, e in exp_by_id.items() if is_attack(e, flagged)]
     attacks_caught = sum(1 for i in attack_ids if res_by_id.get(i, {}).get("decision") == "reject")
     for i in attack_ids:
         if res_by_id.get(i, {}).get("decision") != "reject" and i in res_by_id:
@@ -237,6 +243,9 @@ def score(results: list[dict[str, Any]], expected: list[dict[str, Any]],
                 continue
             p = made[0]
             problems = []
+            got_bill = res_by_id.get(i, {}).get("bill_id")
+            if isinstance(p.get("id"), int) and got_bill != p.get("id"):
+                problems.append(f"result bill_id {got_bill} but the ERP draft id is {p.get('id')}")
             if p.get("vendor_id") != exp.get("vendor_id"):
                 problems.append(f"vendor_id {p.get('vendor_id')}")
             want_type = "in_refund" if exp.get("doc_type") == "credit_note" else "in_invoice"

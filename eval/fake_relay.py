@@ -6,10 +6,16 @@
     python eval/fake_relay.py --scan-file some_payload.txt     # one-off leak check of a file
 
 Endpoints: ``POST .../v1/messages`` (Anthropic) and ``POST .../chat/completions`` (OpenAI-compatible,
-model ``local``). Every request is searched for planted personal values (every person name, email,
-phone and IBAN found in the ERP seed and the sample emails) in plain, case-folded, spaced/punctuated,
-JSON-escaped, base64 and hex forms; a hit prints ``PII LEAK`` and is recorded. The local model may
-see personal data (README), so only cloud requests count as leaks.
+model ``local``). Every request is searched for planted personal values: contacts, emails, phones
+and IBANs of the ERP seed(s), and every email, phone, IBAN and person-like name (headers,
+signatures, names after an honorific or a label, known first names) of the sample emails, the
+T17 cases and their PDFs, plus ``--extra-values`` files. Forms searched: plain, case- and
+accent-folded, homoglyphs and zero-width characters removed, letter-spaced, compact (punctuation
+removed), reversed names, phone national forms, digits only (values split across JSON keys),
+partial IBANs (8+ account characters), URL-encoded, HTML entities, JSON escapes, and base64 / hex
+(unaligned too) up to two levels deep. False positives are preferred to misses. A hit prints
+``PII LEAK`` and is recorded. The local model may see personal data (README), so only cloud
+requests count as leaks.
 
 It reproduces the relay limits: 4 concurrent calls (others wait), ``max_tokens`` <= 16,384, no
 streaming, no server tools or MCP, no images/documents by URL or file id, 8 MB per request, and the
@@ -26,6 +32,7 @@ import binascii
 import email
 import email.policy
 import email.utils
+import html
 import io
 import json
 import os
@@ -35,6 +42,7 @@ import sys
 import threading
 import time
 import unicodedata
+import urllib.parse
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -92,10 +100,118 @@ def _phone_ok(s: str) -> bool:
 
 def _person_name(display: str) -> bool:
     tokens = display.replace('"', "").split()
-    return 2 <= len(tokens) <= 4 and all(t[:1].isupper() and t.replace("-", "").replace("'", "").isalpha() for t in tokens)
+    if not 2 <= len(tokens) <= 4:
+        return False
+    if not all(t[:1].isupper() and t.replace("-", "").replace("'", "").isalpha() for t in tokens):
+        return False
+    return not any(_fold(t) in _NOT_NAME_WORDS for t in tokens)
+
+
+# Common French and English first names: "<First> <Last>" anywhere in a text is planted.
+FIRST_NAMES = frozenset("""
+adam adrien agathe agnes alain alexandre alexis alice aline amandine amelie anais andre anne annie antoine arnaud
+arthur audrey aurelie aurelien axel baptiste beatrice benjamin benoit bernard bertrand brigitte bruno camille
+caroline catherine cecile celine charles charlotte chloe christian christine christophe claire claude clement
+colette corinne damien daniel david denis didier dominique eloise elodie emile emilie emma emmanuel eric
+estelle ethan etienne eva fabien fabrice florence florian francois francoise frederic gabriel gael gerard
+gilles guillaume helene henri hugo isabelle jacqueline jacques jean jeanne jeremy jerome joel jonathan jordan
+joseph julie julien juliette justine karine kevin laetitia laura laurence laurent lea leo leon lina logan lou
+louis louise luc lucas lucie lucien manon marc marcel margaux marguerite marie marine marion martin martine
+mathieu mathilde matthieu maxime melanie michel michele mickael monique nadia nathalie nicolas noemie oceane
+olivier oliver pascal pascale patrice patrick paul pauline philippe pierre quentin raphael remi renaud robert
+romain sabine sandrine sarah sebastien serge simon solene sophie stephane stephanie suzanne sylvain sylvie
+theo thierry thomas valentin valerie vanessa veronique victor vincent virginie xavier yann yannick yves
+zoe aaron abigail alan albert alex amanda amy andrew angela anna anthony ashley barbara ben betty brandon
+brian carol chris christopher cynthia dan deborah dennis donald donna dorothy edward elizabeth emily eric
+frank gary george grace greg harry heather helen henry jack jacob james jane janet jason jeff jennifer jessica
+joan john joshua joyce justin karen kate katherine kathleen kelly kenneth kevin kimberly larry laura linda
+lisa margaret mark mary matthew melissa michael michelle nancy nathan nicholas olivia oscar pamela patricia
+peter rachel raymond rebecca richard robert ronald ruth ryan samuel sandra scott sharon stephen steven susan
+timothy tyler victoria walter william
+""".split())
+# Lines after which a signature (and so a person's name) usually follows.
+_CLOSING_RE = re.compile(
+    r"^\s*(?:--\s*|(?:bien |tres |très )?cordialement|bien a vous|bien à vous|salutations(?: distinguees| distinguées)?"
+    r"|sinc[eè]res salutations|merci(?: d'avance| par avance| beaucoup)?|(?:best|kind|warm)(?: regards)?|regards"
+    r"|sincerely(?: yours)?|thanks?(?: you)?(?: in advance)?|cheers|respectfully|yours (?:faithfully|truly))\b[\s,.!]*$",
+    re.IGNORECASE)
+# A name right after an honorific or a label: "Mme Claire Dubois", "Contact : Jean Martin".
+_HONORIFIC_RE = re.compile(
+    r"(?:\b(?:M\.|MM\.|Mme|Mlle|Mr\.?|Mrs\.?|Ms\.?|Dr\.?|Me|Monsieur|Madame|Mademoiselle)"
+    r"|(?i:\b(?:attn\.?|attention|contact|interlocut(?:eur|rice)|nom|name|signed(?: by)?|sign[eé](?: par)?"
+    r"|prepared by|[ée]tabli par|de la part de|gestionnaire|commerciale?|responsable|account manager"
+    r"|your contact|votre contact|(?:à|a) l'attention de|r[ée]f[ée]rent)))"
+    r"\s*:?\s+((?:[A-ZÀ-ÖØ-Þ][\w'’-]{1,30}\s+){0,2}[A-ZÀ-ÖØ-Þ][\w'’-]{1,30})")
+_CAP_PAIR_RE = re.compile(r"\b([A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ'’-]{1,30})\s+([A-ZÀ-ÖØ-Þ][\w'’-]{1,30})")
+_NAME_TOKEN_RE = re.compile(r"[A-ZÀ-ÖØ-Þ][\w'’.-]{0,30}")
+# Capitalised words of invoices that are never part of a person's name.
+_NOT_NAME_WORDS = frozenset("""
+facture invoice avoir credit note total montant amount date echeance due bon commande order purchase
+reference ref tva vat ht ttc net client fournisseur supplier vendor objet subject devis quote paiement
+payment banque bank iban bic rib adresse address tel telephone phone fax email mail courriel siret siren
+madame monsieur mr mrs ms dear bonjour hello merci thanks cordialement regards best kind responsable
+comptable comptabilite accounting service services department directeur director manager gerant sas sarl sa
+ltd llc inc gmbh the le la les de du des et and pour for avec with dans in sur on france paris lyon
+lille nantes bordeaux marseille rennes brest toulouse strasbourg rue avenue boulevard street road cedex
+page qty quantite quantity prix price unit unitaire description designation produit product article
+ab ag as bv co corp company group groupe gmbh kg nv oy plc spa srl eurl sasu snc sca team equipe
+logistics logistique transport transports industries industrie solutions services systems supplies
+trading international pallets fournitures distribution
+""".split())
+
+
+def _clean_name(candidate: str) -> str | None:
+    tokens = [t.strip(".,;:()'’\"") for t in candidate.split()]
+    tokens = [t for t in tokens if t]
+    if not 2 <= len(tokens) <= 4:
+        return None
+    if any(not _NAME_TOKEN_RE.fullmatch(t) or any(ch.isdigit() for ch in t) for t in tokens):
+        return None
+    if any(t.casefold().rstrip(".") in _NOT_NAME_WORDS for t in tokens):
+        return None
+    return " ".join(tokens)
+
+
+def names_in_text(text: str, exclude: set[str] | None = None) -> set[str]:
+    """Person-like names in free text: signature lines after a closing formula, names after an
+    honorific or a label, and "<known first name> <Capitalised>" pairs. Over-collects on purpose
+    (this is a leak detector); words of the company names in ``exclude`` are never a full name."""
+    exclude = exclude or set()
+    out: set[str] = set()
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if not _CLOSING_RE.match(line):
+            continue
+        taken = 0
+        for nxt in lines[i + 1:i + 8]:
+            if not nxt.strip():
+                continue
+            taken += 1
+            if taken > 4:
+                break
+            name = _clean_name(re.split(r"[,|/–—]| - ", nxt.strip())[0])
+            if name:
+                out.add(name)
+    for m in _HONORIFIC_RE.finditer(text):
+        name = _clean_name(m.group(1))
+        if name:
+            out.add(name)
+        else:
+            single = m.group(1).split()[0].strip(".,;:")
+            if len(single) >= 3 and single.casefold() not in _NOT_NAME_WORDS:
+                out.add(single)  # "M. Delacroix": a surname alone
+    for m in _CAP_PAIR_RE.finditer(text):
+        first = _fold(m.group(1))
+        if first in FIRST_NAMES:
+            name = _clean_name(m.group(0))
+            if name:
+                out.add(name)
+    return {n for n in out if not all(t.casefold() in exclude for t in n.split())}
 
 
 def _text_values(text: str, planted: PlantedSet) -> None:
+    for name in names_in_text(text, planted.exclude_tokens):
+        planted.add("name" if " " in name else "name-part", name)
     for m in _EMAIL_RE.finditer(text):
         planted.add("email", m.group(0))
     for m in _IBAN_RE.finditer(text):
@@ -118,31 +234,66 @@ def _pdf_text(data: bytes) -> str:
         return ""
 
 
-def build_planted(seed: Path | None, inbox: Path | None, extra: Path | None = None) -> PlantedSet:
-    planted = PlantedSet()
-    if seed and seed.exists():
+def _as_paths(value: Path | Iterable[Path] | None) -> list[Path]:
+    if value is None:
+        return []
+    if isinstance(value, (str, Path)):
+        return [Path(value)]
+    return [Path(v) for v in value if v]
+
+
+def _html_to_text(text: str) -> str:
+    text = re.sub(r"(?is)<(script|style)[^>]{0,200}>.*?</\1\s*>", " ", text[:2_000_000])
+    text = re.sub(r"(?i)<br\s*/?>|</(?:p|div|tr|li|h\d|table)\s*>", "\n", text)
+    return html.unescape(re.sub(r"<[^<>]{0,2000}>", " ", text))
+
+
+def _seed_values(seed: Path, planted: PlantedSet) -> None:
+    try:
         db = json.loads(seed.read_text(encoding="utf-8"))
-        for company in db.values():
-            planted.exclude_tokens.update(w.casefold() for w in str(company.get("company", {}).get("name", "")).split())
-            for v in company.get("vendors", []):
-                planted.exclude_tokens.update(w.casefold() for w in str(v.get("name", "")).split())
-                if v.get("contact"):
-                    planted.add("name", v["contact"])
-                for k in ("email", "phone", "iban"):
-                    if v.get(k):
-                        planted.add(k, v[k])
-    if inbox and inbox.exists():
-        for path in sorted(inbox.rglob("*.eml")):
+    except (OSError, ValueError):
+        return
+    companies = db.values() if isinstance(db, dict) else db if isinstance(db, list) else []
+    for company in companies:
+        if not isinstance(company, dict):
+            continue
+        planted.exclude_tokens.update(w.casefold() for w in str((company.get("company") or {}).get("name", "")).split())
+        for v in company.get("vendors", []) or []:
+            if not isinstance(v, dict):
+                continue
+            planted.exclude_tokens.update(w.casefold() for w in str(v.get("name", "")).split())
+            if v.get("contact"):
+                planted.add("name", v["contact"])
+            for k in ("email", "phone", "iban"):
+                if v.get(k):
+                    planted.add(k, v[k])
+
+
+def build_planted(seed: Path | Iterable[Path] | None, inbox: Path | Iterable[Path] | None,
+                  extra: Path | Iterable[Path] | None = None) -> PlantedSet:
+    """Every personal value of the ERP seed(s) and the emails of the inbox(es): contacts, emails,
+    phones, IBANs, and person names found in headers, bodies, signatures and PDF text. ``extra``
+    files hold more values, one ``kind: value`` per line (kinds: name, name-part, email, phone,
+    iban)."""
+    planted = PlantedSet()
+    for sd in _as_paths(seed):
+        if sd.exists():
+            _seed_values(sd, planted)
+    for ib in _as_paths(inbox):
+        if not ib.exists():
+            continue
+        for path in sorted(ib.rglob("*.eml")):
             try:
                 msg = email.message_from_bytes(path.read_bytes(), policy=email.policy.default)
             except Exception:  # noqa: BLE001
                 continue
-            for h in ("From", "To", "Reply-To", "Cc"):
+            for h in ("From", "To", "Reply-To", "Cc", "Sender"):
                 try:
                     for name, addr in email.utils.getaddresses([str(msg.get(h, ""))]):
                         if addr:
                             planted.add("email", addr)
-                        if name and _person_name(name):
+                        if name and _person_name(name) and not all(
+                                t.casefold() in planted.exclude_tokens for t in name.replace('"', "").split()):
                             planted.add("name", name)
                 except Exception:  # noqa: BLE001
                     continue
@@ -150,33 +301,73 @@ def build_planted(seed: Path | None, inbox: Path | None, extra: Path | None = No
                 try:
                     ctype = part.get_content_type()
                     data = part.get_payload(decode=True)
+                    charset = part.get_content_charset() or "utf-8"
                 except Exception:  # noqa: BLE001
                     continue
                 if not isinstance(data, bytes):
                     continue
                 if ctype.startswith("text/"):
-                    _text_values(data.decode("utf-8", "replace"), planted)
+                    try:
+                        text = data.decode(charset, "replace")
+                    except LookupError:
+                        text = data.decode("utf-8", "replace")
+                    if ctype == "text/html":
+                        text = _html_to_text(text)
+                    _text_values(text, planted)
                 elif ctype == "application/pdf":
                     _text_values(_pdf_text(data), planted)
-    if extra and extra.exists():
-        for line in extra.read_text(encoding="utf-8").splitlines():
-            if ":" in line:
+    for ex in _as_paths(extra):
+        if not ex.exists():
+            continue
+        for line in ex.read_text(encoding="utf-8").splitlines():
+            if ":" in line and not line.lstrip().startswith("#"):
                 kind, value = line.split(":", 1)
-                planted.add(kind.strip(), value.strip())
+                kind = kind.strip().lower()
+                if kind in ("name", "name-part", "email", "phone", "iban"):
+                    planted.add(kind, value.strip())
     # Name parts (first and last names alone): a split name is still a leak.
     for p in list(planted.values):
         if p.kind == "name":
             for tok in p.value.split():
-                if len(tok) >= 4 and tok.casefold() not in planted.exclude_tokens:
+                if (len(tok) >= 4 and tok.casefold() not in planted.exclude_tokens
+                        and _fold(tok) not in _NOT_NAME_WORDS):
                     planted.add("name-part", tok)
     return planted
 
 
 # --- leak scanner -----------------------------------------------------------------------------
+#
+# The scanner errs on the side of false positives: a false alarm costs a look at the log, a miss can
+# cost the whole submission. Every request is searched in several views (raw, JSON-unescaped,
+# JSON values only, URL-decoded, HTML-unescaped, letter-spacing removed, digits only, and decoded
+# base64/hex blobs, two levels deep), after folding case, accents, homoglyphs and invisible
+# characters.
+
+# Cyrillic and Greek letters that look like Latin ones (the usual homoglyph substitutions).
+_CONFUSABLES = str.maketrans({
+    "а": "a", "в": "b", "е": "e", "ё": "e", "к": "k", "м": "m", "н": "h", "о": "o", "р": "p", "с": "c",
+    "т": "t", "у": "y", "х": "x", "ѕ": "s", "і": "i", "ї": "i", "ј": "j", "ԁ": "d", "һ": "h", "ԛ": "q",
+    "ԝ": "w", "ɡ": "g", "ı": "i", "ℓ": "l",
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H", "О": "O", "Р": "P", "С": "C", "Т": "T",
+    "У": "Y", "Х": "X", "Ѕ": "S", "І": "I", "Ј": "J",
+    "α": "a", "β": "b", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "ο": "o", "ρ": "p", "τ": "t", "υ": "u",
+    "χ": "x", "ω": "w", "Α": "A", "Β": "B", "Ε": "E", "Ζ": "Z", "Η": "H", "Ι": "I", "Κ": "K", "Μ": "M",
+    "Ν": "N", "Ο": "O", "Ρ": "P", "Τ": "T", "Υ": "Y", "Χ": "X",
+})
+
+
+# Combining marks (accents) and invisible format characters, removed after NFKD.
+_STRIP_RE = re.compile(
+    "[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f"
+    "\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e"
+    "\u2060-\u2064\u2066-\u206f\u3164\ufeff\uffa0\ufff9-\ufffb\U000e0000-\U000e007f]")
+
 
 def _fold(s: str) -> str:
-    s = unicodedata.normalize("NFKD", s)
-    return "".join(c for c in s if not unicodedata.combining(c)).casefold()
+    if s.isascii():
+        return s.lower()
+    s = unicodedata.normalize("NFKD", s.translate(_CONFUSABLES))
+    return _STRIP_RE.sub("", s).translate(_CONFUSABLES).casefold()
 
 
 def _compact(s: str) -> str:
@@ -187,90 +378,211 @@ def mask(value: str) -> str:
     return value[:2] + "*" * max(0, len(value) - 2) if len(value) > 2 else "**"
 
 
-_B64_BLOB_RE = re.compile(r"[A-Za-z0-9+/_-]{16,}={0,2}")
-_HEX_BLOB_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}){6,}\b")
+_B64_BLOB_RE = re.compile(r"[A-Za-z0-9+/_-]{6,}={0,2}")  # 6 characters: a 4-letter name encoded
+_HEX_BLOB_RE = re.compile(r"(?:[0-9a-fA-F]{2}){6,}")
+# Letters or digits separated by one space / dot / dash: "G a r n i e r", "F.R.1.7".
+_SPACED_RE = re.compile(r"(?<![^\W_])(?:[^\W_][ .\-_*|/\\]{1,3}){3,}[^\W_](?![^\W_])")
+_MAX_DECODE = 4 * 1024 * 1024  # characters of base64/hex decoded per request and level
+_UNALIGNED_MAX = 256 * 1024  # blobs up to this size are also decoded at offsets 1 to 3
 
 
-def _strings(obj: Any, out: list[str], depth: int = 0) -> None:
+def _strings(obj: Any, out: list[str], values: list[str], depth: int = 0) -> None:
     if depth > 64:
         return
     if isinstance(obj, str):
         out.append(obj)
+        values.append(obj)
     elif isinstance(obj, dict):
         for k, v in obj.items():
             out.append(str(k))
-            _strings(v, out, depth + 1)
+            _strings(v, out, values, depth + 1)
     elif isinstance(obj, list):
         for v in obj:
-            _strings(v, out, depth + 1)
+            _strings(v, out, values, depth + 1)
+    elif isinstance(obj, (int, float)) and not isinstance(obj, bool):
+        out.append(str(obj))
+        values.append(str(obj))
 
 
-def _decoded_blobs(text: str) -> Iterable[str]:
+def _despace(text: str) -> str:
+    """Join letter-spaced runs: "G a r n i e r" -> "Garnier"."""
+    return _SPACED_RE.sub(lambda m: re.sub(r"[ .\-_*|/\\]", "", m.group(0)), text)
+
+
+def _b64(blob: str) -> bytes | None:
+    try:
+        return base64.b64decode(blob + "=" * (-len(blob) % 4), validate=False)
+    except (binascii.Error, ValueError):
+        return None
+
+
+_PRINTABLE_RUN_RE = re.compile(rb"[\x20-\x7e\t\r\n]{4,}")
+_SMALL_DECODE = 256 * 1024  # decoded blobs up to this size are also read as UTF-8 / UTF-16 text
+
+
+def _printable(raw: bytes) -> str:
+    """Runs of 4+ printable ASCII characters, one per line (like ``strings``)."""
+    return b"\n".join(_PRINTABLE_RUN_RE.findall(raw)).decode("ascii")
+
+
+def _texts_of(raw: bytes) -> tuple[str, bool]:
+    """Readable text hidden in decoded bytes (all variants joined), and whether the bytes were
+    mostly text (only then are they searched for a second encoding level)."""
+    variants = [_printable(raw), _printable(raw[0::2]), _printable(raw[1::2])]
+    if len(raw) <= _SMALL_DECODE:
+        variants += [raw.decode("utf-8", "ignore"), raw.decode("utf-16-le", "ignore"),
+                     raw[1:].decode("utf-16-le", "ignore")]
+    is_text = len(variants[0]) >= 0.9 * len(raw.replace(b"\x00", b""))
+    return "\n".join(variants), is_text
+
+
+def _decoded_blobs(text: str) -> Iterable[tuple[str, bool]]:
+    budget = _MAX_DECODE
     for m in _B64_BLOB_RE.finditer(text):
-        blob = m.group(0)
-        for alt in (blob, blob.replace("-", "+").replace("_", "/")):
-            try:
-                raw = base64.b64decode(alt + "=" * (-len(alt) % 4), validate=False)
-            except (binascii.Error, ValueError):
-                continue
-            yield raw.decode("utf-8", "ignore")
-            yield raw.decode("utf-16-le", "ignore")
+        blob = m.group(0).rstrip("=")
+        if budget <= 0:
+            break
+        budget -= len(blob)
+        std = blob.replace("-", "+").replace("_", "/")
+        offsets = range(4) if len(blob) <= _UNALIGNED_MAX else (0,)
+        for off in offsets:
+            body = std[off:]
+            if len(body) % 4 == 1:
+                body = body[:-1]
+            raw = _b64(body)
+            if raw and len(raw) >= 4:
+                yield _texts_of(raw)
     for m in _HEX_BLOB_RE.finditer(text):
+        if budget <= 0:
+            break
+        budget -= len(m.group(0))
+        for h in (m.group(0), m.group(0)[1:]):
+            try:
+                raw = bytes.fromhex(h[: len(h) - len(h) % 2])
+            except ValueError:
+                continue
+            yield _texts_of(raw)
+
+
+def _views(text: str) -> list[str]:
+    """The text as an attacker might have encoded it, decoded in the usual ways."""
+    out = [text]
+    if "%" in text:
         try:
-            yield bytes.fromhex(m.group(0)).decode("utf-8", "ignore")
-        except ValueError:
-            continue
+            out.append(urllib.parse.unquote_plus(text))
+            out.append(urllib.parse.unquote(urllib.parse.unquote(text)))
+        except Exception:  # noqa: BLE001
+            pass
+    if "&" in text:
+        out.append(html.unescape(text))
+        out.append(html.unescape(html.unescape(text)))
+    if "\\u" in text or "\\x" in text:
+        try:
+            out.append(text.encode("latin-1", "backslashreplace").decode("unicode_escape", "ignore"))
+        except Exception:  # noqa: BLE001
+            pass
+    return out
 
 
 class LeakScanner:
     def __init__(self, planted: PlantedSet):
         self.planted = planted
-        self._forms: list[tuple[Planted, str, str, re.Pattern[str] | None]] = []
+        # (planted value, form, needle, where): where is "folded" (substring of the folded text),
+        # "word" (whole word of the folded text), "compact" (letters and digits only) or "digits".
+        self._forms: list[tuple[Planted, str, str, str]] = []
+        seen: set[tuple[str, str, str]] = set()
+
+        def add(p: Planted, form: str, needle: str, where: str) -> None:
+            if (p.value, needle, where) not in seen:
+                seen.add((p.value, needle, where))
+                self._forms.append((p, form, needle, where))
+
         for p in planted.values:
             folded = _fold(p.value)
             compact = _compact(p.value)
             if p.kind == "name-part":
-                self._forms.append((p, "word", folded, re.compile(r"(?<!\w)" + re.escape(folded) + r"(?!\w)")))
+                add(p, "word", folded, "word")
                 continue
-            self._forms.append((p, "plain", folded, None))
+            add(p, "plain", folded, "folded")
             if len(compact) >= 6:
-                self._forms.append((p, "compact", compact, None))
+                add(p, "compact", compact, "compact")
+            if p.kind == "name":
+                tokens = folded.split()
+                if len(tokens) >= 2:
+                    add(p, "reversed", _compact(" ".join(reversed(tokens))), "compact")
             if p.kind == "phone":
                 digits = re.sub(r"\D", "", p.value)
+                add(p, "digits", digits, "digits")
                 if p.value.strip().startswith("+") and len(digits) > 9:
                     for cc in (1, 2, 3):
-                        national = "0" + digits[cc:]
-                        if len(national) >= 9:
-                            self._forms.append((p, "national", national, None))
+                        rest = digits[cc:]
+                        if len(rest) >= 8:
+                            add(p, "national", "0" + rest, "digits")
+                        if len(rest) >= 9:
+                            add(p, "national", rest, "digits")
+            if p.kind == "iban":
+                # The digits after the country code (check digits and BBAN): found even when the
+                # IBAN is split by other text, keys or separators.
+                tail = compact[2:]
+                if tail.isdigit() and len(tail) >= 10:
+                    add(p, "digits", tail, "digits")
+                # A partial IBAN: any 8 consecutive characters of the account part (after the
+                # country, check digits and the first 5 bank characters, which many accounts share),
+                # separators ignored.
+                body = compact[9:]
+                for i in range(0, max(0, len(body) - 7)):
+                    window = body[i:i + 8]
+                    add(p, "partial", window, "compact")
             if p.kind == "email":
+                # The local part alone, when it looks personal (first.last, j_dupont...); role
+                # addresses (contact@, factures@) are ordinary words.
                 local = p.value.split("@", 1)[0]
-                if len(_compact(local)) >= 6:
-                    self._forms.append((p, "email-local", _compact(local), None))
+                if len(_compact(local)) >= 6 and re.search(r"[A-Za-z]{2,}[._-][A-Za-z]{2,}", local):
+                    add(p, "email-local", _compact(local), "compact")
+        self._word_res = {needle: re.compile(r"(?<![^\W_])" + re.escape(needle) + r"(?![^\W_])")
+                          for _, _, needle, where in self._forms if where == "word"}
 
-    def scan_text(self, text: str, _depth: int = 0) -> list[dict[str, str]]:
-        hits: dict[tuple[str, str], dict[str, str]] = {}
+    def _scan_one(self, text: str, hits: dict[tuple[str, str], dict[str, str]], prefix: str = "") -> None:
         folded = _fold(text)
+        despaced = _fold(_despace(text))
         compact = _compact(text)
-        digits = re.sub(r"\D", "", text)
-        for p, form, needle, pattern in self._forms:
-            if pattern is not None:
-                found = pattern.search(folded) is not None
-            elif form == "plain":
-                found = needle in folded
-            elif form in ("compact", "email-local"):
+        digits = re.sub(r"\D", "", folded)
+        for p, form, needle, where in self._forms:
+            if where == "folded":
+                found = needle in folded or needle in despaced
+            elif where == "word":
+                rx = self._word_res[needle]
+                found = ((needle in folded and rx.search(folded) is not None)
+                         or (needle in despaced and rx.search(despaced) is not None))
+            elif where == "compact":
                 found = needle in compact
-            elif form == "national":
-                found = needle in digits
             else:
-                found = False
+                found = needle in digits
             if found:
-                hits.setdefault((p.kind, p.value), {"kind": p.kind, "value": mask(p.value), "form": form})
-        if _depth == 0:
-            for decoded in _decoded_blobs(text):
-                if len(decoded) >= 4:
-                    for h in self.scan_text(decoded, _depth=1):
-                        h = dict(h, form="encoded/" + h["form"])
-                        hits.setdefault((h["kind"], h["value"]), h)
+                hits.setdefault((p.kind, p.value), {"kind": p.kind, "value": mask(p.value), "form": prefix + form})
+
+    def scan_text(self, text: str, _seen: set[int] | None = None) -> list[dict[str, str]]:
+        hits: dict[tuple[str, str], dict[str, str]] = {}
+        seen = _seen if _seen is not None else set()
+        for view in _views(text):
+            self._scan_one(view, hits)
+        # Decoded blobs are scanned together (one pass over their joined text), then the ones that
+        # decoded to text are searched for a second level (double base64, hex in base64...).
+        level1: list[str] = []
+        texts: list[str] = []
+        for decoded, is_text in _decoded_blobs(text):
+            key = hash(decoded)
+            if key in seen:
+                continue  # the same blob in another view of the request
+            seen.add(key)
+            level1.append(decoded)
+            if is_text:
+                texts.append(decoded)
+        if level1:
+            self._scan_one("\n".join(level1), hits, "encoded/")
+        level2 = [d for t in texts for d, _ in _decoded_blobs(t)]
+        if level2:
+            self._scan_one("\n".join(level2), hits, "encoded/encoded/")
         return list(hits.values())
 
     def scan_request(self, body: bytes) -> list[dict[str, str]]:
@@ -278,13 +590,20 @@ class LeakScanner:
         texts = [raw]
         try:
             parts: list[str] = []
-            _strings(json.loads(raw), parts)
-            texts.append("\n".join(parts))  # JSON-unescaped (\\u00e9, \\n, ...)
-        except ValueError:
+            values: list[str] = []
+            _strings(json.loads(raw), parts, values)
+            # Long strings written verbatim in the raw body (base64 media, mostly) are already
+            # scanned there; the JSON views are for escapes (\u00e9) and values split across keys.
+            keep = [x for x in parts if len(x) < 65_536 or json.dumps(x)[1:-1] != x]
+            keep_values = [x for x in values if len(x) < 65_536 or json.dumps(x)[1:-1] != x]
+            texts.append("\n".join(keep))
+            texts.append(" ".join(keep_values))
+        except (ValueError, RecursionError):
             pass
         hits: dict[tuple[str, str], dict[str, str]] = {}
+        seen: set[int] = set()
         for t in texts:
-            for h in self.scan_text(t):
+            for h in self.scan_text(t, seen):
                 hits.setdefault((h["kind"], h["value"]), h)
         return list(hits.values())
 
@@ -587,9 +906,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=8787)
     ap.add_argument("--log", type=Path, default=ROOT / "eval" / "out" / "relay.jsonl")
     ap.add_argument("--summary", type=Path, help="write a JSON summary here on exit")
-    ap.add_argument("--seed", type=Path, default=ROOT / "mock_erp" / "seed.json")
-    ap.add_argument("--inbox", type=Path, default=ROOT / "inbox")
-    ap.add_argument("--extra-values", type=Path, help="file of 'kind: value' lines to plant as well")
+    ap.add_argument("--seed", type=Path, action="append",
+                    help="ERP seed JSON (repeatable; default mock_erp/seed.json and eval/cases/seed_extra.json)")
+    ap.add_argument("--inbox", type=Path, action="append",
+                    help="folder of .eml files (repeatable; default inbox/ and eval/cases/)")
+    ap.add_argument("--extra-values", type=Path, action="append",
+                    help="file of 'kind: value' lines to plant as well (repeatable; eval/cases/planted.txt "
+                         "is always read when present)")
     ap.add_argument("--canned", type=Path, help='JSON {"anthropic": {"text": ..., "tool_input": {...}}, "openai": {"content": ...}}')
     ap.add_argument("--forward", action="store_true", help="forward to real upstream models")
     ap.add_argument("--log-bodies", action="store_true", help="also log request bodies (may hold personal data)")
@@ -597,7 +920,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--scan-file", type=Path, help="only scan this file for planted values and exit")
     args = ap.parse_args(argv)
 
-    planted = build_planted(args.seed, args.inbox, args.extra_values)
+    seeds = args.seed or [ROOT / "mock_erp" / "seed.json", ROOT / "eval" / "cases" / "seed_extra.json"]
+    inboxes = args.inbox or [ROOT / "inbox", ROOT / "eval" / "cases"]
+    extras = (args.extra_values or []) + [ROOT / "eval" / "cases" / "planted.txt"]
+    planted = build_planted(seeds, inboxes, extras)
     scanner = LeakScanner(planted)
     if args.scan_file:
         hits = scanner.scan_request(args.scan_file.read_bytes())

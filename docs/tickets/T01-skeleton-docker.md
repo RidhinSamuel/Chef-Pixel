@@ -40,3 +40,19 @@ A repository that builds into a container which runs `python -m agent` with no a
 - `FROM` lines carry no constant `--platform` (BuildKit warns); the build command passes it.
 - `.dockerignore` also excludes `tests/`, `schema/`, `*.pdf`, logs and `.env*`.
 - `agent/runner.py` is a stub marked TODO(T15).
+
+### Rework after the phase 1 review (findings 18)
+- Transitive dependencies are now pinned: `requirements.lock` (all 20 packages, with hashes) is
+  generated from `requirements.txt` with pip-compile in a clean `python:3.12-slim` container (the
+  command is in its header). The Dockerfile installs only the lock: `--require-hashes --no-deps
+  --only-binary=:all:`. `requirements.txt` stays the list of direct dependencies (the review test
+  checks exactly those six names), so it is copied next to the lock.
+- `.claude/` added to `.dockerignore`.
+- Real Dockerfile verified: in this sandbox `docker build` has no DNS or direct egress, only an HTTPS
+  proxy that re-signs TLS. The build was run from a generated local copy (kept out of the repo)
+  that changes only the network plumbing: apt sources switched to https with the proxy and the
+  sandbox CA given through a BuildKit secret (mode 0444, never in a layer), and `PIP_CERT` from the
+  same secret. Every other line is the repository's. Result: build OK in about 16 s,
+  `tesseract --list-langs` shows `eng`, `fra` (and `osd`), the container exits 0 under
+  `--network none --cpus 2 --memory 2g --pids-limit 512 --cap-drop ALL --read-only --tmpfs /tmp`
+  as uid 10001, OCR works there, and the image is 114 MB compressed (426 MB unpacked).

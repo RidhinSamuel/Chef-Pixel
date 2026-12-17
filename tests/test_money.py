@@ -10,7 +10,7 @@ from agent.money import compute_totals, line_amount, line_tax, round2, totals_ok
 
 
 @pytest.mark.parametrize("x,expected", [
-    (D("0.005"), D("0.01")), (D("2.675"), D("2.68")), (2.675, D("2.68")), ("1.005", D("1.01")),
+    (D("0.005"), D("0.01")), (D("2.675"), D("2.68")), ("1.005", D("1.01")),
     (D("0.004999"), D("0.00")), (D("-0.005"), D("-0.01")), (D("1234.5"), D("1234.50")), (7, D("7.00")),
     (D("92.625"), D("92.63")), (D("23.925"), D("23.93")), (D("6.175"), D("6.18")),
 ])
@@ -96,14 +96,48 @@ def test_totals_ok_doc_level_rate():
     assert totals_ok(doc)[0]
 
 
-def test_totals_ok_infers_common_rate_only_when_exact():
+def test_totals_ok_never_infers_a_rate_from_the_tax():
+    """Review finding 13: no rate printed and none given -> not checkable, even when 20 % fits."""
     doc = ExtractedDoc(doc_type="invoice", lines=_lines(P017["rows"]), untaxed=D(P017["untaxed"]),
                        tax=D(P017["tax"]), total=D(P017["total"]))
     ok, msg = totals_ok(doc)
-    assert ok and "inferred" in msg
+    assert not ok and "no tax rate" in msg
+    assert totals_ok(doc, rate=D("20"))[0]  # rate given by the caller (e.g. the vendor's country)
+    assert totals_ok(doc, rate=D("19"))[0] is False
     doc.tax = D("780.18")
     doc.total = D("4680.99")
+    assert totals_ok(doc, rate=D("20"))[0] is False
+
+
+def test_totals_ok_printed_zero_tax_means_zero_rate():
+    lines = _lines([("Washer", "3", "6.175", "18.53")])
+    doc = ExtractedDoc(doc_type="invoice", lines=lines, untaxed=D("18.53"), tax=D("0.00"), total=D("18.53"))
+    assert totals_ok(doc)[0]
+
+
+def test_totals_ok_document_rate_conflicting_with_line_rate():
+    lines = [Line("a", D(1), D("100"), D("20")), Line("b", D(1), D("100"), None)]
+    doc = ExtractedDoc(doc_type="invoice", lines=lines, untaxed=D("200"), tax=D("30"), total=D("230"),
+                       tax_rate=D("10"))
     assert totals_ok(doc)[0] is False
+
+
+@pytest.mark.parametrize("bad", [0.1, 1e30])
+def test_money_refuses_floats(bad):
+    with pytest.raises(TypeError):
+        round2(bad)
+    with pytest.raises(TypeError):
+        line_amount(bad, D("1"))
+
+
+@pytest.mark.parametrize("big", [D("1E+15"), D("1E+30"), D("-123456789012345678901234567.5")])
+def test_money_absurd_values_raise_value_error(big):
+    with pytest.raises(ValueError):
+        round2(big)
+    with pytest.raises(ValueError):
+        compute_totals([Line("a", big, D("1"), D("20"))])
+    ok, why = totals_ok(ExtractedDoc(lines=[Line("a", big, D("1"), D("20"))], total=D("1")))
+    assert ok is False and why
 
 
 def test_totals_ok_zero_rate_us_invoice():

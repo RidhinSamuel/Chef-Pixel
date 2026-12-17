@@ -11,7 +11,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Any, Literal
 
-from .normalize import fmt_amount, fmt_date
+from .normalize import fmt_amount, fmt_date, strip_invisible
 
 __all__ = [
     "Attachment",
@@ -25,12 +25,29 @@ __all__ = [
     "DECISIONS",
     "DOC_TYPES",
     "CLIENTS",
+    "canonical_client",
 ]
 
 DECISIONS = ("draft", "review", "reject")
 DOC_TYPES = ("invoice", "credit_note", "other")
 CLIENTS = ("nord", "sud", "ouest")
 MAX_REASON_LEN = 400
+MAX_FIELD_LEN = 200
+# Written for a folder that is not one of the three companies: the schema only accepts these three
+# values, and a schema-invalid line could cost the whole file. The reason says what happened.
+FALLBACK_CLIENT = "nord"
+# Line and paragraph separators that str.splitlines() honours inside a JSON string written with
+# ensure_ascii=False. Result lines are written with ensure_ascii=True, these are also removed from
+# free text.
+_LINE_BREAKS = dict.fromkeys(map(ord, "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"), " ")
+
+
+def canonical_client(name: object) -> str | None:
+    """``"nord"`` for ``"Nord"``, ``" NORD "``, ``"nord"``; ``None`` for anything not a company."""
+    if not isinstance(name, str):
+        return None
+    folded = strip_invisible(name).strip().casefold()
+    return folded if folded in CLIENTS else None
 
 
 @dataclass
@@ -61,6 +78,9 @@ class Email:
     headers: dict[str, str] = field(default_factory=dict)
     # Added (T03): problems met while reading the email (never personal data).
     errors: list[str] = field(default_factory=list)
+    # Added (review of T03): zero-width / invisible characters were found (and removed) somewhere in
+    # the subject, bodies or attachment names. A hidden-content signal for T10.
+    invisible_chars: bool = False
 
 
 @dataclass
@@ -124,8 +144,11 @@ class Decision:
 def _clean_str(value: Any) -> str | None:
     if value is None:
         return None
-    s = str(value).strip()
-    return s or None
+    try:
+        s = str(value).strip()
+    except Exception:  # noqa: BLE001 - a broken __str__ must not lose the line
+        return None
+    return s[:MAX_FIELD_LEN] or None
 
 
 def _clean_int(value: Any) -> int | None:
@@ -153,7 +176,11 @@ def _clean_confidence(value: Any) -> float | None:
 
 
 def _clean_reason(value: Any) -> str:
-    s = " ".join(str(value or "").split())
+    try:
+        s = str(value or "")
+    except Exception:  # noqa: BLE001
+        s = ""
+    s = " ".join(strip_invisible(s).translate(_LINE_BREAKS).split())
     if not s:
         s = "No reason recorded; a person should check this email."
     if len(s) > MAX_REASON_LEN:
@@ -189,9 +216,14 @@ class Result:
         doc_type = self.doc_type if self.doc_type in DOC_TYPES else "other"
         bill_id = _clean_int(self.bill_id) if decision == "draft" else None
         currency = _clean_str(self.currency)
+        client = canonical_client(self.client)
+        reason = self.reason
+        if client is None:
+            client = FALLBACK_CLIENT
+            reason = f"Unknown company folder, not one of {', '.join(CLIENTS)}. {reason or ''}"
         return {
             "id": str(self.id),
-            "client": str(self.client),
+            "client": client,
             "decision": decision,
             "doc_type": doc_type,
             "vendor_id": _clean_int(self.vendor_id),
@@ -205,9 +237,12 @@ class Result:
             "po": _clean_str(self.po),
             "bill_id": bill_id,
             "confidence": _clean_confidence(self.confidence),
-            "reason": _clean_reason(self.reason),
+            "reason": _clean_reason(reason),
         }
 
     def to_json_line(self) -> str:
-        """One JSON object, no trailing newline."""
-        return json.dumps(self.to_dict(), ensure_ascii=False, separators=(", ", ": "))
+        """One JSON object on one physical line, no trailing newline. Never raises.
+
+        ``ensure_ascii=True``: every non-ASCII character, including U+2028, U+2029 and U+0085 that
+        ``str.splitlines()`` treats as line ends, is written as a ``\\uXXXX`` escape."""
+        return json.dumps(self.to_dict(), ensure_ascii=True, separators=(", ", ": "))

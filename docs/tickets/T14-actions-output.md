@@ -33,3 +33,10 @@ Create exactly one draft for each `draft` decision, and write one valid result l
 - Every line validates against `schema/result.schema.json`.
 - After a sample run, the ERP action log has exactly one `create_draft` per `draft` line, with the
   same `source_email`, and nothing else.
+
+## Notes (from the phase 1 review)
+- `Result.to_dict()` keeps a `draft` with `bill_id=None` as `draft`. T14 must downgrade it: a
+  `draft` line is written only with the id returned by `erp.create_draft`; when creation raises, the
+  decision is `review` (and `create_draft` has already polled the ERP for a draft it may have made).
+- An email from a folder that is not one of the three companies gets `client: "nord"` in its line
+  (schema enum) and a reason that says so (T02); never create a draft for it.

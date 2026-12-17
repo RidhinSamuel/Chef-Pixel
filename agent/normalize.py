@@ -12,6 +12,9 @@ from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 __all__ = [
+    "INVISIBLE_CHARS",
+    "strip_invisible",
+    "has_invisible",
     "parse_amount",
     "parse_quantity",
     "parse_price",
@@ -22,11 +25,42 @@ __all__ = [
     "fmt_date",
 ]
 
+# Characters that render as nothing (zero-width spaces and joiners, word joiner, invisible
+# operators, BOM, soft hyphen, bidi controls, Mongolian vowel separator, combining grapheme joiner,
+# Hangul fillers). Attackers put them inside words ("app\u200broved") to defeat keyword checks and
+# inside numbers ("1\u200b234,50"). Every module that produces text removes them with
+# :func:`strip_invisible`; :func:`has_invisible` tells whether some were present (a hidden-content
+# signal for T10).
+INVISIBLE_CHARS = (
+    "\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180e\u180f"
+    "\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
+    "\u2060\u2061\u2062\u2063\u2064\u2066\u2067\u2068\u2069\u206a\u206b\u206c\u206d\u206e\u206f"
+    "\u3164\ufeff\uffa0"
+)
+_INVISIBLE_TABLE = {ord(c): None for c in INVISIBLE_CHARS}
+_INVISIBLE_RE = re.compile("[" + INVISIBLE_CHARS + "\U000e0000-\U000e007f]")
+
+
+def strip_invisible(text: str) -> str:
+    """Remove zero-width / invisible formatting characters (and Unicode tag characters)."""
+    if not text:
+        return text
+    if _INVISIBLE_RE.search(text) is None:
+        return text
+    return _INVISIBLE_RE.sub("", text)
+
+
+def has_invisible(text: str) -> bool:
+    """True when ``text`` holds at least one character removed by :func:`strip_invisible`."""
+    return bool(text) and _INVISIBLE_RE.search(text) is not None
+
+
 _MAX_NUMBER_LEN = 64
 _MAX_DATE_LEN = 200
 _MAX_CURRENCY_SCAN = 200_000
 _MAX_INT_DIGITS = 15  # a bill above 10^15 is not a bill
 _CENT = Decimal("0.01")
+_MAX_OUTPUT = Decimal(10) ** _MAX_INT_DIGITS  # fmt_amount gives None at or above this
 
 # Spaces that are used as thousands separators: normal, no-break, narrow no-break, thin, figure,
 # punctuation, hair, en/em spaces, plus apostrophes (Swiss style 1'234.50).
@@ -37,8 +71,8 @@ _MINUS_CHARS = "-\u2212\u2012\u2013\u2014\ufe63\uff0d"
 # Currency markers removed before parsing a number (longest first).
 _CURRENCY_TOKEN_RE = re.compile(
     r"(?i)(?:US\$|CA\$|C\$|A\$|AU\$|NZ\$|HK\$|S\$|R\$|\$|€|£|¥|₹|₣|"
-    r"\b(?:EUR|EUROS?|USD|GBP|CHF|CAD|AUD|JPY|CNY|SEK|NOK|DKK|PLN|CZK|HUF|INR|MAD|TND|"
-    r"XOF|ZAR|NZD|HKD|SGD|BRL|MXN|TRY|RON|BGN)\b)"
+    r"(?<![A-Za-z])(?:EUROS?|EUR|USD|GBP|CHF|CAD|AUD|JPY|CNY|SEK|NOK|DKK|PLN|CZK|HUF|INR|MAD|TND|"
+    r"XOF|ZAR|NZD|HKD|SGD|BRL|MXN|TRY|RON|BGN)(?![A-Za-z]))"
 )
 
 # Shape of what is left once signs, currency and spaces are handled.
@@ -65,7 +99,9 @@ def _parse_number(s: object, hint: str | None, kind: str) -> Decimal | None:
     direct = _to_decimal(s)
     if direct is not None or not isinstance(s, str):
         return direct
-    text = unicodedata.normalize("NFKC", s).strip()
+    if len(s) > 4 * _MAX_NUMBER_LEN:
+        return None
+    text = strip_invisible(unicodedata.normalize("NFKC", s)).strip()
     if not text or len(text) > _MAX_NUMBER_LEN:
         return None
     if hint is not None:
@@ -145,7 +181,11 @@ def _parse_number(s: object, hint: str | None, kind: str) -> Decimal | None:
     elif hint == "en":
         decimal_sep = "."
     elif kind == "price":
-        # Unit prices often carry 3 decimals with a dot (4.785); a comma means thousands.
+        # Unit prices often carry 3 decimals with a dot (4.785). A comma followed by 3 digits is
+        # a decimal comma for a French vendor (17,835 EUR) but thousands for an English one:
+        # without a hint we do not guess.
+        if sep == ",":
+            return None
         decimal_sep = "."
     else:
         decimal_sep = ""  # amounts: thousands (ticket rule)
@@ -186,7 +226,8 @@ def parse_amount(s: object, hint: str | None = None) -> Decimal | None:
 
 
 def parse_price(s: object, hint: str | None = None) -> Decimal | None:
-    """Like :func:`parse_amount` but keeps every decimal; without a hint ``4.785`` is 4.785."""
+    """Like :func:`parse_amount` but keeps every decimal; without a hint ``4.785`` is 4.785 and
+    ``17,835`` is ``None`` (ambiguous: pass ``hint="fr"`` for French documents)."""
     return _parse_number(s, hint, "price")
 
 
@@ -203,7 +244,7 @@ _ISO_CODES = (
 ).split()
 _CURRENCY_SCAN_RE = re.compile(
     r"(US\$|CA\$|C\$|AU\$|A\$|NZ\$|HK\$|S\$|R\$|\$|€|£|¥|₹)"
-    r"|\b(" + "|".join(_ISO_CODES) + r")\b"
+    r"|(?<![A-Za-z])(" + "|".join(_ISO_CODES) + r")(?![A-Za-z])"
     r"|\b(euros?|dollars? US|US dollars?)\b",
     re.IGNORECASE,
 )
@@ -262,7 +303,7 @@ _MONTHS = {
 _ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)")
 _NUM_DATE_RE = re.compile(r"(?<!\d)(\d{1,2})([/.\-])(\d{1,2})\2(\d{4}|\d{2})(?!\d)")
 _DAY_MONTH_RE = re.compile(
-    r"(?<![\w])(\d{1,2})(?:er|st|nd|rd|th|e)?[ .\-/]{0,3}([a-z]{3,9})\.?[ .,\-/]{0,3}(\d{4})(?!\d)"
+    r"(?<![\w])(\d{1,2})(?:er|st|nd|rd|th|e)?[ .\-/]{0,3}([a-z]{3,9})\.?[ .,\-/]{0,3}(\d{4}|\d{2})(?![\d:h])"
 )
 _MONTH_DAY_RE = re.compile(
     r"(?<![\w])([a-z]{3,9})\.?[ ]{0,3}(\d{1,2})(?:st|nd|rd|th)?[ ]{0,2},?[ ]{0,3}(\d{4})(?!\d)"
@@ -313,7 +354,7 @@ def parse_date(s: object, country: str | None = None) -> date | None:
         return s
     if not isinstance(s, str) or not s.strip():
         return None
-    text = _fold(s.strip()[:_MAX_DATE_LEN])
+    text = _fold(strip_invisible(s.strip()[:_MAX_DATE_LEN]))
     candidates: list[tuple[int, date]] = []
 
     for m in _ISO_DATE_RE.finditer(text):
@@ -329,7 +370,7 @@ def parse_date(s: object, country: str | None = None) -> date | None:
     for m in _DAY_MONTH_RE.finditer(text):
         month = _MONTHS.get(m.group(2))
         if month:
-            d = _mk(int(m.group(3)), month, int(m.group(1)))
+            d = _mk(_year(m.group(3)), month, int(m.group(1)))
             if d:
                 candidates.append((m.start(), d))
                 break
@@ -360,13 +401,17 @@ def date_is_ambiguous(s: object) -> bool:
 # --- Output formats ---------------------------------------------------------------------------
 
 def fmt_amount(value: object) -> str | None:
-    """``Decimal("1234.5")`` -> ``"1234.50"`` (half up). ``None`` or non-finite -> ``None``."""
+    """``Decimal("1234.5")`` -> ``"1234.50"`` (half up). ``None``, non-finite or absurd values
+    (10^15 and above) -> ``None``. Never raises."""
     if isinstance(value, str):
         value = parse_amount(value)
     d = _to_decimal(value)
-    if d is None:
+    if d is None or abs(d) >= _MAX_OUTPUT:
+        return None  # no bill is that large: an absurd value is dropped, never an exception
+    try:
+        q = d.quantize(_CENT, rounding=ROUND_HALF_UP)
+    except InvalidOperation:
         return None
-    q = d.quantize(_CENT, rounding=ROUND_HALF_UP)
     if q == 0:
         q = Decimal("0.00")  # never "-0.00"
     return format(q, "f")

@@ -5,8 +5,10 @@
 FROM python:3.12-slim AS build
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /build
-COPY requirements.txt .
-RUN pip install --prefix=/install --only-binary=:all: -r requirements.txt
+# requirements.txt lists the direct dependencies; requirements.lock pins every package (transitive
+# ones included) with hashes, so the build is reproducible and a tampered wheel fails the build.
+COPY requirements.txt requirements.lock ./
+RUN pip install --prefix=/install --only-binary=:all: --no-deps --require-hashes -r requirements.lock
 
 # ---- Stage 2: runtime ----------------------------------------------------------------------------
 FROM python:3.12-slim

@@ -41,3 +41,9 @@ generically (French and English, many layouts).
 - On the 18 sample bills, tier 1 alone produces correct fields for at least 14; the rest are left to
   tier 2. Measure with `eval/score.py`.
 - Tests with layouts that are not in the samples (write at least 5 synthetic texts).
+
+## Notes (from the phase 1 review)
+- `parse_price("17,835")` returns `None` without a hint: always pass the document's number format
+  (`hint="fr"` for French documents), detected per document.
+- `money.totals_ok(doc, rate=None)` never infers a rate from the tax: set `doc.tax_rate` to the single
+  rate printed on the document, or pass `rate` explicitly.
