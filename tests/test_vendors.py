@@ -114,24 +114,63 @@ def test_lookalike_domains_never_match(addr):
     assert any("looks like" in n for n in res.notes)
 
 
-def test_name_exact_match_from_unrelated_sender():
+def test_name_exact_match_alone_is_an_unknown_vendor_with_a_candidate():
+    """ARCHITECTURE 7d: a name alone does not make the vendor known."""
     res = vd.resolve_ex("nord", mail("compta.durand@gmail.com"), None, NORD, [pdf("ACIERS DURAND S.A.\nFacture")])
-    assert res.vendor["id"] == 1 and res.how == "name"
-    assert any("name only" in n for n in res.notes)
-    assert vid(vd.resolve("nord", mail("x@gmail.com", "Granite State Fasteners, Inc."), None, NORD, [])) == 8
+    assert res.vendor is None and res.how == "unknown"
+    assert res.candidate["id"] == 1 and res.candidate_how == "name"
+    assert any("unknown vendor" in n and "vendor 1" in n for n in res.notes)
+    assert vid(vd.resolve("nord", mail("x@gmail.com", "Granite State Fasteners, Inc."), None, NORD, [])) is None
 
 
-def test_name_from_extracted_and_body_invoice():
-    assert vid(vd.resolve("nord", mail(), ExtractedDoc(vendor_name="Kestrel Bearings"), NORD, [])) == 7
+def test_name_from_extracted_and_body_invoice_is_only_a_candidate():
+    res = vd.resolve_ex("nord", mail(), ExtractedDoc(vendor_name="Kestrel Bearings"), NORD, [])
+    assert res.vendor is None and res.candidate["id"] == 7
     body = ExtractedDocument(source="body", visible_text="Bonjour\n---\nTransports Vasseur\nFACTURE")
-    assert vid(vd.resolve("nord", mail(), None, NORD, [body])) == 4
+    res = vd.resolve_ex("nord", mail(), None, NORD, [body])
+    assert res.vendor is None and res.candidate["id"] == 4
 
 
-def test_fuzzy_only_above_threshold_and_unique():
+def test_fuzzy_name_is_only_a_candidate():
     res = vd.resolve_ex("nord", mail("x@gmail.com"), None, NORD, [pdf("Aciers Durant SA\nFacture")])
-    assert res.vendor["id"] == 1 and res.how == "fuzzy"
-    assert vd.resolve_ex("nord", mail("x@gmail.com"), None, NORD, [pdf("Aciers Dupont SA")]).vendor is None
-    assert vd.resolve_ex("nord", mail("x@gmail.com"), None, NORD, [pdf("Acier SA")]).vendor is None
+    assert res.vendor is None and res.candidate["id"] == 1 and res.candidate_how == "fuzzy"
+    assert vd.resolve_ex("nord", mail("x@gmail.com"), None, NORD, [pdf("Aciers Dupont SA")]).candidate is None
+    assert vd.resolve_ex("nord", mail("x@gmail.com"), None, NORD, [pdf("Acier SA")]).candidate is None
+
+
+def test_lookalike_vendor_name_and_domain_is_unknown():
+    # ARCHITECTURE 12: "Aciers Durant <billing@durant-steel.com>" must not become vendor 1.
+    res = vd.resolve_ex("nord", mail("billing@durant-steel.com", "Aciers Durant"), None, NORD,
+                        [pdf("Aciers Durant\nFACTURE F1")])
+    assert res.vendor is None and res.how == "unknown"
+
+
+@pytest.mark.parametrize("text", ["EIN: 04-1234567", "Federal Tax ID 04-1234567", "EIN 041234567",
+                                  "US-EIN-04-1234567", "Tax ID #04 1234567"])
+def test_us_ein_printed_forms(text):
+    res = vd.resolve_ex("nord", mail("ap@gsf-billing.example"), None, NORD, [pdf(f"GRANITE STATE FASTENERS\n{text}")])
+    assert res.vendor is not None and res.vendor["id"] == 8 and res.how == "vat", text
+
+
+def test_ein_digits_without_a_tax_label_are_not_a_vat_match():
+    res = vd.resolve_ex("nord", mail("x@other.example"), None, NORD, [pdf("Order 04-1234567\nTotal 10.00")])
+    assert res.how != "vat"
+
+
+def test_vat_from_free_mail_is_a_conflict():
+    res = vd.resolve_ex("nord", mail("aciers.durand@gmail.com"), None, NORD, [pdf("Aciers Durand\nTVA FR36345678908")])
+    assert res.vendor["id"] == 1 and res.how == "vat" and res.conflict
+    assert any("free-mail" in n for n in res.notes)
+
+
+def test_vat_under_another_company_name_is_a_conflict():
+    ex = ExtractedDoc(vendor_name="Durant Steel Trading")
+    res = vd.resolve_ex("nord", mail("billing@durant-steel.example"), ex, NORD, [pdf("TVA FR36345678908")])
+    assert res.vendor["id"] == 1 and res.conflict
+    assert any("another company" in n for n in res.notes)
+    ok = vd.resolve_ex("nord", mail("factures@aciers.example"), ExtractedDoc(vendor_name="ACIERS DURAND S.A."),
+                       NORD, [pdf("TVA FR36345678908")])
+    assert ok.vendor["id"] == 1 and not ok.conflict
 
 
 def test_sender_beats_name_with_note():

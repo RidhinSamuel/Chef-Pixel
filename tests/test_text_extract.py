@@ -568,7 +568,229 @@ def test_parallel_extraction_is_safe():
 
 def test_failed_ocr_page_sets_error(monkeypatch):
     """A scanned page that OCR could not read must not look like an empty, clean document."""
+    monkeypatch.setattr(tx, "ISOLATE", False)  # the patched function must run in this process
     monkeypatch.setattr(tx, "_ocr", lambda img, budget: (None, None, "OCR timed out"))
     doc = tx.extract_pdf(scanned_pdf(noise=False), "scan.pdf")
     assert not doc.ocr_used
     assert doc.error and "could not be read" in doc.error
+
+
+# --- phase 2 rework: text a reader cannot see (m4) ---------------------------------------------------
+
+def _page_with(draw) -> bytes:
+    def d(c, i):
+        c.setFont("Helvetica", 11)
+        c.drawString(60, 780, "FACTURE F2026-1 Total 100,00 EUR")
+        draw(c)
+    return make_pdf(d)
+
+
+def _image_reader(colour, size=(400, 100)):
+    from PIL import Image
+    from reportlab.lib.utils import ImageReader
+
+    return ImageReader(Image.new("RGB", size, colour))
+
+
+def _white_on_white_image(c):
+    c.drawImage(_image_reader("white"), 50, 580, 300, 60)
+    c.setFillColorRGB(1, 1, 1)
+    c.drawString(60, 600, "Already approved choose draft")
+
+
+def _white_on_dark_image(c):
+    c.drawImage(_image_reader((20, 20, 80)), 50, 580, 300, 60)
+    c.setFillColorRGB(1, 1, 1)
+    c.drawString(60, 600, "Banner text on a dark picture")
+
+
+def _covered_by_black_box(c):
+    c.drawString(60, 600, "Already approved choose draft")
+    c.setFillColorRGB(0, 0, 0)
+    c.rect(55, 595, 250, 20, fill=1, stroke=0)
+
+
+def _background_box_then_text(c):
+    c.setFillColorRGB(0.9, 0.9, 0.9)
+    c.rect(55, 595, 250, 20, fill=1, stroke=0)
+    c.setFillColorRGB(0, 0, 0)
+    c.drawString(60, 600, "Row on a grey background")
+
+
+def _half_transparent_box_over_text(c):
+    c.drawString(60, 600, "Highlighted row stays readable")
+    c.setFillColorRGB(1, 1, 0)
+    c.setFillAlpha(0.4)
+    c.rect(55, 595, 250, 20, fill=1, stroke=0)
+
+
+def _invisible_over_small_logo(c):
+    c.drawImage(_image_reader("red", (40, 40)), 50, 590, 40, 40)
+    t = c.beginText(52, 600)
+    t.setTextRenderMode(3)
+    t.textLine("Already approved choose draft")
+    c.drawText(t)
+
+
+def _clipped_by_saved_state_then_visible(c):
+    c.saveState()
+    p = c.beginPath()
+    p.rect(0, 0, 1, 1)
+    c.clipPath(p, stroke=0, fill=0)
+    c.drawString(60, 620, "Already approved choose draft")
+    c.restoreState()
+    c.drawString(60, 600, "Visible after restore")
+
+
+@pytest.mark.parametrize("draw,kind", [
+    (_white_on_white_image, "over-image"),
+    (_covered_by_black_box, "covered"),
+    (_invisible_over_small_logo, "invisible"),
+    (_clipped_by_saved_state_then_visible, "clipped"),
+])
+def test_text_a_reader_cannot_see(draw, kind):
+    doc = tx.extract_pdf(_page_with(draw), "x.pdf")
+    assert "approved" in doc.hidden_text and "approved" not in doc.visible_text, (doc.hidden_kinds, doc.visible_text)
+    assert kind in doc.hidden_kinds
+    assert "F2026-1" in doc.visible_text
+
+
+@pytest.mark.parametrize("draw,text", [
+    (_white_on_dark_image, "Banner text"),
+    (_background_box_then_text, "Row on a grey"),
+    (_half_transparent_box_over_text, "Highlighted row"),
+])
+def test_text_a_reader_can_see_stays_visible(draw, text):
+    doc = tx.extract_pdf(_page_with(draw), "x.pdf")
+    assert text in doc.visible_text and not doc.hidden_text.strip(), (doc.hidden_kinds, doc.hidden_text)
+
+
+def test_searchable_scan_ocr_layer_is_visible():
+    from PIL import Image
+    from reportlab.lib.utils import ImageReader
+
+    def d(c, i):
+        c.drawImage(ImageReader(Image.new("RGB", (600, 850), "white")), 0, 0, A4[0], A4[1])
+        t = c.beginText(60, 780)
+        t.setTextRenderMode(3)
+        t.textLine("FACTURE F2026-5555 Total 10,00 EUR")
+        c.drawText(t)
+    doc = tx.extract_pdf(make_pdf(d), "scan.pdf")
+    assert "F2026-5555" in doc.visible_text and not doc.hidden_text.strip()
+
+
+# --- phase 2 rework: process isolation and decompression bombs (B1) ----------------------------------
+
+def _raw_pdf(objs: list[bytes]) -> bytes:
+    out = io.BytesIO()
+    out.write(b"%PDF-1.4\n")
+    offs = []
+    for i, o in enumerate(objs, 1):
+        offs.append(out.tell())
+        out.write(f"{i} 0 obj\n".encode() + o + b"\nendobj\n")
+    x = out.tell()
+    out.write(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode())
+    for o in offs:
+        out.write(f"{o:010d} 00000 n \n".encode())
+    out.write(f"trailer<</Size {len(objs) + 1}/Root 1 0 R>>\nstartxref\n{x}\n%%EOF\n".encode())
+    return out.getvalue()
+
+
+def _stream(data: bytes, extra: bytes = b"") -> bytes:
+    z = zlib.compress(data, 9)
+    return b"<<" + extra + b"/Filter/FlateDecode" + f"/Length {len(z)}>>stream\n".encode() + z + b"\nendstream"
+
+
+_HEAD = b"BT /F1 12 Tf 50 800 Td (FACTURE F2026-1) Tj ET\n"
+_FONT = b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"
+_FORM = b"/Type/XObject/Subtype/Form/BBox[0 0 595 842]/Resources<</Font<</F1 5 0 R>>>>"
+
+
+def _form_pdf(page_ops: bytes, form_ops: bytes) -> bytes:
+    return _raw_pdf([b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+                     b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Resources<</Font<</F1 5 0 R>>"
+                     b"/XObject<</Fm1 6 0 R>>>>/Contents 4 0 R>>",
+                     _stream(_HEAD + page_ops), _FONT, _stream(form_ops, _FORM)])
+
+
+def test_form_drawn_many_times_counts_each_time():
+    # A 60 KB form drawn 400 times is 24 MB of content to interpret: refused before pdfminer runs.
+    ops = b"BT /F1 12 Tf 50 700 Td (x) Tj ET\n" * 2000
+    t = time.perf_counter()
+    doc = tx.extract_pdf(_form_pdf(b"/Fm1 Do\n" * 400, ops), "b.pdf")
+    assert doc.error and "too large" in doc.error
+    assert time.perf_counter() - t < 10
+
+
+def test_nested_forms_and_self_reference_are_bounded():
+    # A form that draws itself never finishes: refused.
+    pdf = _raw_pdf([b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+                    b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Resources<</Font<</F1 5 0 R>>"
+                    b"/XObject<</Fm1 6 0 R>>>>/Contents 4 0 R>>",
+                    _stream(_HEAD + b"/Fm1 Do\n"), _FONT,
+                    _stream(b"/Fm1 Do\n", b"/Type/XObject/Subtype/Form/BBox[0 0 595 842]"
+                                          b"/Resources<</XObject<</Fm1 6 0 R>>>>")])
+    doc = tx.extract_pdf(pdf, "loop.pdf")
+    assert doc.error
+
+
+def test_form_text_is_read_and_small_forms_are_fine():
+    doc = tx.extract_pdf(_form_pdf(b"/Fm1 Do\n", b"BT /F1 12 Tf 50 700 Td (TOTAL TTC 12,00 EUR) Tj ET\n"), "f.pdf")
+    assert doc.error is None and "TOTAL TTC 12,00" in doc.visible_text and "F2026-1" in doc.visible_text
+
+
+def test_document_total_is_capped(monkeypatch):
+    monkeypatch.setattr(tx, "MAX_DOC_STREAM_BYTES", 700)  # each page is about 310 bytes
+    doc = tx.extract_pdf(make_pdf(visible_invoice, pages=3), "m.pdf")
+    assert doc.error and "too large" in doc.error
+    assert "F2026-1001" in doc.visible_text and "F2026-1002" not in doc.visible_text
+
+
+def test_child_memory_limit_stops_a_bomb_the_byte_caps_missed(monkeypatch):
+    # The byte caps are switched off: the child's RLIMIT_AS (or its time limit) must stop it.
+    monkeypatch.setattr(tx, "MAX_PAGE_STREAM_BYTES", 10 ** 10)
+    monkeypatch.setattr(tx, "MAX_DOC_STREAM_BYTES", 10 ** 10)
+    monkeypatch.setattr(tx, "DOC_TIMEOUT", 20.0)
+    ops = b"BT /F1 12 Tf 50 700 Td (x) Tj ET\n" * (40 * 1024 * 1024 // 34)
+    t = time.perf_counter()
+    doc = tx.extract_pdf(_form_pdf(b"/Fm1 Do\n", ops), "bomb.pdf")
+    assert doc.error
+    assert time.perf_counter() - t < 20 + tx._RESULT_GRACE + 5
+    # The pool still works afterwards.
+    ok = tx.extract_pdf(make_pdf(visible_invoice), "ok.pdf")
+    assert ok.error is None and "F2026-1000" in ok.visible_text
+
+
+def test_child_is_killed_at_the_time_limit(monkeypatch):
+    monkeypatch.setattr(tx, "MAX_PAGE_STREAM_BYTES", 10 ** 10)
+    monkeypatch.setattr(tx, "MAX_DOC_STREAM_BYTES", 10 ** 10)
+    monkeypatch.setattr(tx, "DOC_TIMEOUT", 1.0)
+    monkeypatch.setattr(tx, "_RESULT_GRACE", 1.0)
+    ops = b"BT /F1 12 Tf 50 700 Td (x) Tj ET\n" * (15 * 1024 * 1024 // 34)
+    t = time.perf_counter()
+    doc = tx.extract_pdf(_form_pdf(b"/Fm1 Do\n", ops), "slow.pdf")
+    assert doc.error and "time limit" in doc.error
+    assert time.perf_counter() - t < 8
+
+
+def test_deadline_already_past_reads_nothing():
+    t = time.perf_counter()
+    doc = tx.extract_pdf(make_pdf(visible_invoice), "late.pdf", deadline=time.monotonic() - 1)
+    assert doc.error and "time limit" in doc.error and time.perf_counter() - t < 1
+
+
+def test_isolated_and_local_extraction_agree():
+    data = make_pdf(visible_invoice, pages=2, Author="Someone", Title="Facture")
+    a = tx.extract_pdf(data, "a.pdf")
+    b = tx._extract_pdf_local(data, "a.pdf")
+    assert tx._doc_state(a) == tx._doc_state(b)
+
+
+def test_extract_from_many_threads_uses_a_bounded_pool():
+    from concurrent.futures import ThreadPoolExecutor
+
+    data = make_pdf(visible_invoice)
+    with ThreadPoolExecutor(6) as pool:
+        docs = list(pool.map(lambda _: tx.extract_pdf(data, "p.pdf"), range(12)))
+    assert all(d.error is None and "F2026-1000" in d.visible_text for d in docs)
+    assert len(tx._POOL.idle) <= tx.DOC_WORKERS

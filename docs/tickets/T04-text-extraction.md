@@ -1,6 +1,6 @@
 # T04 Document text extraction (text layer, hidden text, metadata, OCR)
 
-Status: done (pending review)
+Status: reworked after the phase 2 review (pending review)
 Depends on: T02, T03
 
 ## Goal
@@ -73,3 +73,32 @@ metadata, entirely locally.
 - For T06/T09: OCR text can confuse `O`/`0` (P005 shows `PNO1002` for `PN01002`); compare references
   with the ERP tolerantly when `ocr_used`. Layout text keeps column spacing; tables are appended after
   a `[table]` line as `a | b | c` rows.
+
+### Rework after the phase 2 review (B1, m4)
+- B1 / ARCHITECTURE 7c: `extract_pdf` and `extract_image` run in a child process (`python -c`, so the
+  parent's main module is never re-run; spawn-safe under pytest and `python -m agent`) with
+  `RLIMIT_AS` = 700 MB (`DOC_MEMORY_LIMIT`) and a wall-clock limit of `DOC_TIMEOUT` = 60 s per
+  document, shortened by `deadline`. The child stops itself at the limit and returns what it read; it
+  is killed 5 s later if it has not answered. Killed, crashed or out of memory: the document gets
+  `error` ("document could not be read (...)"), never an exception, never a hang. A pool of at most
+  `DOC_WORKERS` (env, default 2) children is reused; a child that failed, grew past 350 MB or served
+  200 documents is replaced. If no child can be started, the document is read in process (logged).
+  The module's limits are sent with each job, so a changed constant applies in the child.
+  `ISOLATE = False` runs in process (only for tests that monkeypatch internal functions).
+  `shutdown_workers()` stops idle children (they also end with the main process).
+- First line of defence, before pdfminer runs: decoded content bytes per page include every Form
+  XObject drawn, recursively, counted once per `Do` (a small form drawn 10,000 times counts 10,000
+  times), self-drawing forms and nesting deeper than 12 are refused, ASCIIHex/ASCII85 + Flate chains
+  are decoded with a bound. Caps: 16 MB per page, 48 MB per document (`MAX_DOC_STREAM_BYTES`).
+- Measured (4 CPUs, this sandbox): child start about 0.4 s (once per child); overhead per text PDF
+  about 20 ms (30 ms isolated vs 11 ms in process, 15 sample PDFs); OCR P002 5.0 s, P005 4.5 s
+  isolated (same as in process). The tester's bombs are refused in under 1 s by the byte caps; with
+  the caps switched off, the child hits its memory limit (20 s) or the time limit, parent RSS stays
+  at 83 MB.
+- m4: also hidden: text under a later opaque rectangle or image covering the glyph (`covered`),
+  fill alpha below 0.1 from ExtGState `/ca` (`transparent`), outside the clipping box of `W n`
+  (`clipped`; tracked through `q`/`Q` and into Form XObjects), and glyphs over an image whose box is
+  uniform in a pdfium render (`over-image`: white on a white picture; best effort, only rendered when
+  a page has text over an image). Render mode 3 is visible only over a picture covering at least half
+  the page (the OCR layer of a searchable scan); over a small picture it is `invisible`.
+  Semi-transparent highlights and backgrounds drawn before the text stay visible.

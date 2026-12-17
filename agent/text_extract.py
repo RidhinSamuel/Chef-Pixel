@@ -20,7 +20,9 @@ Zero-width / invisible characters are removed from every extracted string;
 Bounds: at most ``MAX_PDF_PAGES`` pages read and ``MAX_OCR_PAGES`` pages OCR'd per document, a per
 document time budget, page content streams and embedded images checked for decompression bombs
 before they are decoded, image pixel caps (``PIL.Image.MAX_IMAGE_PIXELS``), at most
-``OCR_CONCURRENCY`` OCR runs at once in the process. Nothing here logs document content.
+``OCR_CONCURRENCY`` OCR runs at once in the process. PDFs and images are read in memory-limited
+child processes with a wall-clock limit (ARCHITECTURE 7c, see "Process isolation" below). Nothing
+here logs document content.
 """
 from __future__ import annotations
 
@@ -67,7 +69,8 @@ MIN_FONT_SIZE = 2.0  # glyphs smaller than this (pt) are hidden text
 MAX_TEXT_CHARS = 500_000  # per document and per kind (visible / hidden)
 MAX_META_VALUE = 4_000
 MAX_META_KEYS = 60
-MAX_PAGE_STREAM_BYTES = 16 * 1024 * 1024  # decoded content stream bytes per page
+MAX_PAGE_STREAM_BYTES = 16 * 1024 * 1024  # decoded content bytes per page (forms drawn included)
+MAX_DOC_STREAM_BYTES = 48 * 1024 * 1024  # the same, for the whole document
 MAX_XMP_BYTES = 512 * 1024
 MAX_RECTS_FOR_BACKGROUND = 3_000
 MAX_CHARS_PER_PAGE = 200_000
@@ -345,15 +348,110 @@ def _extract_text_file(data: bytes, name: str, kind: str) -> ExtractedDocument:
 
 _RENDER_MODE_OK = False
 _Device: Any = None
+_Interpreter: Any = None
 try:
     import pdfplumber
     import pdfplumber.page as _plumber_page
     from pdfminer.pdfinterp import PDFPageInterpreter
     from pdfminer.pdfpage import PDFPage
     from pdfminer.pdftypes import resolve1
+    from pdfminer.psparser import literal_name
+    from pdfminer.utils import apply_matrix_pt
+
+    def _num(v: Any, default: float) -> float:
+        try:
+            f = float(resolve1(v))
+        except (TypeError, ValueError):
+            return default
+        return default if math.isnan(f) else f
+
+    class _StateInterpreter(PDFPageInterpreter):  # type: ignore[misc]
+        """Also follows what pdfminer ignores: the fill / stroke alpha of ExtGState (``gs``) and
+        the clipping path (``W n``, as a bounding box), both saved and restored with ``q`` / ``Q``
+        and inherited by Form XObjects. The device reads the current values from ``device._xstate``
+        (pdfminer hands the device copies of the graphic state)."""
+
+        _inherit: dict[str, Any] | None = None
+
+        def init_resources(self, resources):  # type: ignore[no-untyped-def]
+            super().init_resources(resources)
+            ext = resolve1(resources.get("ExtGState")) if isinstance(resources, dict) else None
+            self._extg = ext if isinstance(ext, dict) else {}
+
+        def init_state(self, ctm):  # type: ignore[no-untyped-def]
+            super().init_state(ctm)
+            self._x = dict(self._inherit) if self._inherit else {"ca": 1.0, "CA": 1.0, "clip": None}
+            self._xstack: list[dict[str, Any]] = []
+            self._sync()
+
+        def _sync(self) -> None:
+            self.device._xstate = self._x
+
+        def do_Do(self, xobjid_arg):  # type: ignore[no-untyped-def]
+            try:
+                super().do_Do(xobjid_arg)
+            finally:
+                self._sync()  # a form's own state ends with it
+
+        def subinterp(self):  # type: ignore[no-untyped-def]
+            interp = super().subinterp()
+            interp._inherit = dict(self._x)
+            return interp
+
+        def do_q(self):  # type: ignore[no-untyped-def]
+            super().do_q()
+            if len(self._xstack) < 1000:
+                self._xstack.append(dict(self._x))
+
+        def do_Q(self):  # type: ignore[no-untyped-def]
+            super().do_Q()
+            if self._xstack:
+                self._x = self._xstack.pop()
+            self._sync()
+
+        def do_gs(self, name):  # type: ignore[no-untyped-def]
+            try:
+                params = resolve1(getattr(self, "_extg", {}).get(literal_name(name)))
+            except Exception:  # noqa: BLE001
+                params = None
+            if isinstance(params, dict):
+                if "ca" in params:
+                    self._x["ca"] = max(0.0, min(1.0, _num(params.get("ca"), 1.0)))
+                if "CA" in params:
+                    self._x["CA"] = max(0.0, min(1.0, _num(params.get("CA"), 1.0)))
+            self._sync()
+
+        def _clip(self) -> None:
+            pts: list[tuple[float, float]] = []
+            for seg in self.curpath[:2000]:
+                nums = [v for v in seg[1:] if isinstance(v, (int, float))]
+                pts.extend(zip(nums[0::2], nums[1::2]))
+            if not pts:
+                return
+            dev = [apply_matrix_pt(self.ctm, p) for p in pts]
+            box = (min(p[0] for p in dev), min(p[1] for p in dev), max(p[0] for p in dev), max(p[1] for p in dev))
+            old = self._x.get("clip")
+            if old is not None:
+                box = (max(box[0], old[0]), max(box[1], old[1]), min(box[2], old[2]), min(box[3], old[3]))
+            self._x["clip"] = box
+            self._sync()
+
+        def do_W(self):  # type: ignore[no-untyped-def]
+            self._clip()
+
+        def do_W_a(self):  # type: ignore[no-untyped-def]
+            self._clip()
 
     class _RenderModeDevice(_plumber_page.PDFPageAggregatorWithMarkedContent):  # type: ignore[misc]
+        """Records on each object what pdfplumber does not keep: the text render mode, the drawing
+        order (``seq``), the fill alpha, and whether a glyph lies outside the clipping box."""
+
         _tr = 0
+        _seq = 0
+
+        def _next_seq(self) -> int:
+            self._seq += 1
+            return self._seq
 
         def render_string(self, textstate, seq, ncs, graphicstate):  # type: ignore[no-untyped-def]
             try:
@@ -366,71 +464,178 @@ try:
             adv = super().render_char(*args, **kwargs)
             objs = getattr(self.cur_item, "_objs", None)
             if objs:
-                objs[-1].render_mode = self._tr
+                obj = objs[-1]
+                obj.render_mode = self._tr
+                obj.seq = self._next_seq()
+                x = getattr(self, "_xstate", None) or {}
+                obj.fill_alpha = float(x.get("CA" if self._tr in (1, 5) else "ca", 1.0))
+                clip = x.get("clip")
+                if clip is not None:
+                    cx, cy = (obj.x0 + obj.x1) / 2, (obj.y0 + obj.y1) / 2
+                    obj.clipped = not (clip[0] - 0.5 <= cx <= clip[2] + 0.5 and clip[1] - 0.5 <= cy <= clip[3] + 0.5)
             return adv
 
-    _plumber_page.ALL_ATTRS.add("render_mode")
+        def paint_path(self, gstate, stroke, fill, evenodd, path):  # type: ignore[no-untyped-def]
+            objs = self.cur_item._objs
+            n = len(objs)
+            super().paint_path(gstate, stroke, fill, evenodd, path)
+            x = getattr(self, "_xstate", None) or {}
+            for obj in objs[n:]:
+                obj.seq = self._next_seq()
+                obj.fill_alpha = float(x.get("ca", 1.0))
+
+        def render_image(self, name, stream):  # type: ignore[no-untyped-def]
+            super().render_image(name, stream)
+            objs = getattr(self.cur_item, "_objs", None)
+            if objs:
+                objs[-1].seq = self._next_seq()
+
+    _plumber_page.ALL_ATTRS.update({"render_mode", "seq", "fill_alpha", "clipped"})
     _Device = _RenderModeDevice
+    _Interpreter = _StateInterpreter
     _RENDER_MODE_OK = True
 except Exception:  # noqa: BLE001 - pdfplumber missing or changed: colour/size checks still run
     pdfplumber = None  # type: ignore[assignment]
 
 
 def _layout_with_render_mode(page: Any) -> None:
-    """Build the page layout with the render-mode device (pdfplumber reuses ``page._layout``)."""
+    """Build the page layout with the recording device (pdfplumber reuses ``page._layout``)."""
     if not _RENDER_MODE_OK or hasattr(page, "_layout"):
         return
     device = _Device(page.pdf.rsrcmgr, pageno=page.page_number, laparams=page.pdf.laparams)
-    interpreter = PDFPageInterpreter(page.pdf.rsrcmgr, device)
+    interpreter = _Interpreter(page.pdf.rsrcmgr, device)
     interpreter.process_page(page.page_obj)
     page._layout = device.get_result()
 
 
-def _decoded_size_ok(stream: Any, limit: int) -> bool:
-    """False when a content stream would inflate beyond ``limit`` bytes (bounded check: the data is
-    inflated in chunks and thrown away, never held whole)."""
+_DO_RE = re.compile(rb"/([^\s/\[\]()<>{}%]{1,127})\s*Do(?![A-Za-z0-9])")
+_FLATE = ("FlateDecode", "Fl")
+_PRE_FILTERS = ("ASCIIHexDecode", "AHx", "ASCII85Decode", "A85")
+_MAX_FORM_DEPTH = 12
+
+
+def _filter_names(stream: Any) -> list[str]:
+    filters = stream.get_filters() if hasattr(stream, "get_filters") else []
+    out = []
+    for f in filters or []:
+        f = f[0] if isinstance(f, tuple) else f
+        out.append(str(getattr(resolve1(f), "name", f)))
+    return out
+
+
+def _stream_scan(stream: Any, limit: int) -> tuple[int, dict[bytes, int]] | None:
+    """Decoded size of a content stream and how often it draws each named XObject (``/Fm1 Do``),
+    or ``None`` when it would inflate beyond ``limit`` bytes. Inflation is bounded: at most
+    ``limit`` bytes are ever produced."""
     try:
         stream = resolve1(stream)
         raw = getattr(stream, "rawdata", None)
         if raw is None:
-            return True  # already decoded by pdfminer
-        filters = stream.get_filters() if hasattr(stream, "get_filters") else []
-        names = [str(getattr(f[0] if isinstance(f, tuple) else f, "name", f)) for f in (filters or [])]
-        if not names:
-            return len(raw) <= limit
-        if names[0] not in ("FlateDecode", "Fl"):
-            return len(raw) <= limit  # other filters: compressed size only
-        d = zlib.decompressobj()
-        total = 0
-        buf = raw
-        while buf:
-            chunk = d.decompress(buf, 1 << 20)
-            total += len(chunk)
-            if total > limit:
-                return False
-            buf = d.unconsumed_tail
-            if not chunk and not buf:
-                break
-        return True
+            data = getattr(stream, "data", None) or b""  # already decoded by pdfminer
+        else:
+            data = raw
+            for name in _filter_names(stream):
+                if name in _FLATE:
+                    d = zlib.decompressobj()
+                    out = d.decompress(data, limit + 1)
+                    if len(out) > limit or d.unconsumed_tail:
+                        return None
+                    data = out
+                elif name in ("ASCIIHexDecode", "AHx"):
+                    from pdfminer.ascii85 import asciihexdecode
+
+                    data = asciihexdecode(data)
+                elif name in ("ASCII85Decode", "A85"):
+                    from pdfminer.ascii85 import ascii85decode
+
+                    data = ascii85decode(data)
+                else:
+                    break  # LZW, RunLength...: bounded ratios, counted at this size
+        if len(data) > limit:
+            return None
+        counts: dict[bytes, int] = {}
+        if b"Do" in data:
+            for m in _DO_RE.finditer(data):
+                counts[m.group(1)] = counts.get(m.group(1), 0) + 1
+        return len(data), counts
     except zlib.error:
-        return True  # corrupt stream: pdfminer will report it
+        return 0, {}  # corrupt stream: pdfminer will report it
     except Exception:  # noqa: BLE001
-        return True
+        return 0, {}
 
 
-def _page_streams_ok(page_obj: Any) -> bool:
-    total_ok = True
-    try:
-        contents = getattr(page_obj, "contents", None) or []
-        for s in contents[:200]:
-            if not _decoded_size_ok(s, MAX_PAGE_STREAM_BYTES):
-                total_ok = False
-                break
-        if len(contents) > 200:
-            total_ok = False
-    except Exception:  # noqa: BLE001
-        pass
-    return total_ok
+class _StreamBudget:
+    """Decoded content bytes a page makes pdfminer interpret: its content streams plus every Form
+    XObject it draws, recursively, counted once per ``Do`` (a 1 KB form drawn 10,000 times is
+    10 MB of work). A page above ``MAX_PAGE_STREAM_BYTES`` or a document above
+    ``MAX_DOC_STREAM_BYTES`` is not interpreted at all."""
+
+    def __init__(self) -> None:
+        self.total = 0
+        self._forms: dict[Any, int | None] = {}
+
+    def page_cost(self, page_obj: Any) -> int | None:
+        limit = MAX_PAGE_STREAM_BYTES
+        try:
+            contents = getattr(page_obj, "contents", None) or []
+            if len(contents) > 200:
+                return None
+            cost = 0
+            draws: dict[bytes, int] = {}
+            for st in contents:
+                scan = _stream_scan(st, limit - cost)
+                if scan is None:
+                    return None
+                cost += scan[0]
+                for k, n in scan[1].items():
+                    draws[k] = draws.get(k, 0) + n
+            resources = resolve1(getattr(page_obj, "resources", None) or {})
+            extra = self._draws_cost(draws, resources, 0, frozenset(), limit - cost)
+            return None if extra is None else cost + extra
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def _draws_cost(self, draws: dict[bytes, int], resources: Any, depth: int, stack: frozenset,
+                    limit: int) -> int | None:
+        if not draws:
+            return 0
+        xobjects = resolve1(resources.get("XObject")) if isinstance(resources, dict) else None
+        if not isinstance(xobjects, dict):
+            return 0
+        total = 0
+        for name, n in draws.items():
+            ref = xobjects.get(name.decode("latin-1"))
+            if ref is None:
+                continue
+            xobj = resolve1(ref)
+            attrs = getattr(xobj, "attrs", None)
+            if not isinstance(attrs, dict) or str(getattr(resolve1(attrs.get("Subtype")), "name", "")) != "Form":
+                continue
+            key = getattr(ref, "objid", None) or id(xobj)
+            cost = self._form_cost(key, xobj, resources, depth, stack, limit)
+            if cost is None:
+                return None
+            total += n * cost
+            if total > limit:
+                return None
+        return total
+
+    def _form_cost(self, key: Any, xobj: Any, resources: Any, depth: int, stack: frozenset,
+                   limit: int) -> int | None:
+        if key in stack or depth >= _MAX_FORM_DEPTH:
+            return None  # a form that draws itself, or nesting deeper than any real document
+        if key in self._forms:
+            return self._forms[key]
+        scan = _stream_scan(xobj, limit)
+        if scan is None:
+            self._forms[key] = None
+            return None
+        own = resolve1(xobj.attrs.get("Resources"))
+        inner = self._draws_cost(scan[1], own if isinstance(own, dict) else resources, depth + 1,
+                                 stack | {key}, limit - scan[0])
+        cost = None if inner is None else scan[0] + inner
+        self._forms[key] = cost
+        return cost
 
 
 def _to_rgb(color: Any) -> tuple[float, float, float] | None:
@@ -475,11 +680,19 @@ LOW_CONTRAST = 1.4  # same threshold as hidden HTML text (T03)
 
 
 class _Backgrounds:
-    """Filled rectangles and images of a page, to know what lies behind a glyph."""
+    """Filled rectangles and images of a page, to know what lies behind (and over) a glyph."""
 
     def __init__(self, page: Any) -> None:
         self.rects: list[tuple[float, float, float, float, float, tuple[float, float, float] | None]] = []
         self.images: list[tuple[float, float, float, float]] = []
+        # Opaque shapes drawn after some text (filled rectangles and images): (seq, x0, x1, top, bottom).
+        self.covers: list[tuple[int, float, float, float, float]] = []
+        self.scan_images: list[tuple[float, float, float, float]] = []
+        try:
+            px0, ptop, px1, pbottom = (float(v) for v in page.bbox)
+            page_area = max(1.0, (px1 - px0) * (pbottom - ptop))
+        except Exception:  # noqa: BLE001
+            page_area = 1e12
         try:
             for r in (page.rects or [])[:MAX_RECTS_FOR_BACKGROUND]:
                 if not r.get("fill"):
@@ -487,16 +700,39 @@ class _Backgrounds:
                 x0, x1, top, bottom = float(r["x0"]), float(r["x1"]), float(r["top"]), float(r["bottom"])
                 area = max(0.0, x1 - x0) * max(0.0, bottom - top)
                 self.rects.append((x0, x1, top, bottom, area, _to_rgb(r.get("non_stroking_color"))))
+                seq = r.get("seq")
+                if isinstance(seq, int) and float(r.get("fill_alpha", 1.0) or 0.0) >= 0.95:
+                    self.covers.append((seq, x0, x1, top, bottom))
         except Exception:  # noqa: BLE001
             self.rects = []
         try:
             for im in (page.images or [])[:500]:
-                self.images.append((float(im["x0"]), float(im["x1"]), float(im["top"]), float(im["bottom"])))
+                box = (float(im["x0"]), float(im["x1"]), float(im["top"]), float(im["bottom"]))
+                self.images.append(box)
+                if (box[1] - box[0]) * (box[3] - box[2]) >= 0.5 * page_area:
+                    self.scan_images.append(box)  # a scanned page (its OCR layer is visible text)
+                seq = im.get("seq")
+                if isinstance(seq, int):
+                    self.covers.append((seq, box[0], box[1], box[2], box[3]))
         except Exception:  # noqa: BLE001
             self.images = []
+        self.covers = self.covers[:MAX_RECTS_FOR_BACKGROUND]
 
     def over_image(self, x: float, y: float) -> bool:
         return any(x0 <= x <= x1 and t <= y <= b for x0, x1, t, b in self.images)
+
+    def over_scan(self, x: float, y: float) -> bool:
+        return any(x0 <= x <= x1 and t <= y <= b for x0, x1, t, b in self.scan_images)
+
+    def covered(self, seq: Any, x0: float, x1: float, top: float, bottom: float) -> bool:
+        """An opaque rectangle or image drawn after the glyph covers all of it."""
+        if not isinstance(seq, int) or not self.covers:
+            return False
+        tol = 0.5
+        for s, cx0, cx1, ct, cb in self.covers:
+            if s > seq and cx0 - tol <= x0 and x1 <= cx1 + tol and ct - tol <= top and bottom <= cb + tol:
+                return True
+        return False
 
     def colour_at(self, x: float, y: float) -> tuple[float, float, float] | None:
         """Fill colour of the smallest filled rectangle under the point; white (the page) if none;
@@ -512,8 +748,14 @@ class _Backgrounds:
         return _WHITE
 
 
+# A glyph over an image whose rendered box is this uniform (grey levels 0-255) cannot be seen.
+_UNIFORM_RANGE = 24
+_MAX_RENDER_CHECKS = 5_000
+
+
 def _hidden_kind(ch: dict[str, Any], page_box: tuple[float, float, float, float], bg: _Backgrounds) -> str | None:
-    """Why a glyph is not visible, or ``None`` when it is (or might be) visible."""
+    """Why a glyph is not visible, or ``None`` when it is (or might be) visible. ``"?image"`` means
+    the glyph lies over an image: only a render can tell (see :func:`_check_over_images`)."""
     text = ch.get("text") or ""
     if not text:
         return None
@@ -524,11 +766,19 @@ def _hidden_kind(ch: dict[str, Any], page_box: tuple[float, float, float, float]
     cx, cy = (x0 + x1) / 2, (top + bottom) / 2
     mode = ch.get("render_mode", 0)
     if mode in (3, 7):
-        # Invisible glyphs exactly over a picture are the OCR layer of a searchable scan: they
+        # Invisible glyphs over a full-page picture are the OCR layer of a searchable scan: they
         # describe what the picture shows, so they are read as visible text.
-        if bg.over_image(cx, cy):
+        if bg.over_scan(cx, cy):
             return None
         return "invisible"
+    if ch.get("clipped"):
+        return "clipped"
+    try:
+        alpha = float(ch.get("fill_alpha", 1.0))
+    except (TypeError, ValueError):
+        alpha = 1.0
+    if alpha < 0.1:
+        return "transparent"
     px0, ptop, px1, pbottom = page_box
     if x1 <= px0 or x0 >= px1 or bottom <= ptop or top >= pbottom:
         return "offpage"
@@ -541,6 +791,8 @@ def _hidden_kind(ch: dict[str, Any], page_box: tuple[float, float, float, float]
         return "tiny"
     if text.strip() and (x1 - x0) < 0.08 * size_f and len(text.strip()) == 1:
         return "squeezed"  # horizontal scaling near zero
+    if bg.covered(ch.get("seq"), x0, x1, top, bottom):
+        return "covered"
     if mode in (1, 5):
         colour = _to_rgb(ch.get("stroking_color"))
     else:
@@ -549,10 +801,49 @@ def _hidden_kind(ch: dict[str, Any], page_box: tuple[float, float, float, float]
         return None
     back = bg.colour_at(cx, cy)
     if back is None:
-        return None
+        return "?image"
     if _contrast(colour, back) < LOW_CONTRAST:
         return "white" if min(colour) >= 0.85 else "low-contrast"
     return None
+
+
+def _check_over_images(page: Any, index: int, chars: list[dict[str, Any]],
+                       renderer: "_PageRenderer | None") -> set[int]:
+    """Best effort for glyphs drawn over an image: render the page and call a glyph hidden when its
+    box is uniform in the render (white text on a white picture shows nothing). Returns the ids of
+    the hidden glyphs."""
+    hidden: set[int] = set()
+    if renderer is None or not chars:
+        return hidden
+    scale = 2.0
+    try:
+        img = renderer.render(index, scale)
+    except Exception:  # noqa: BLE001
+        return hidden
+    try:
+        px0, ptop = float(page.bbox[0]), float(page.bbox[1])
+        w, h = img.size
+        for ch in chars[:_MAX_RENDER_CHECKS]:
+            if not (ch.get("text") or "").strip():
+                continue
+            x0 = int((float(ch["x0"]) - px0) * scale)
+            x1 = int(math.ceil((float(ch["x1"]) - px0) * scale))
+            t = int((float(ch["top"]) - ptop) * scale)
+            b = int(math.ceil((float(ch["bottom"]) - ptop) * scale))
+            x0, x1, t, b = max(0, x0), min(w, x1), max(0, t), min(h, b)
+            if x1 - x0 < 1 or b - t < 1:
+                continue
+            lo, hi = img.crop((x0, t, x1, b)).getextrema()
+            if hi - lo <= _UNIFORM_RANGE:
+                hidden.add(id(ch))
+    except Exception:  # noqa: BLE001
+        return hidden
+    finally:
+        try:
+            img.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return hidden
 
 
 def _tables_text(page: Any) -> str:
@@ -606,7 +897,7 @@ def _pdf_metadata(pdf: Any, doc: ExtractedDocument) -> None:
         xmp_ref = catalog.get("Metadata") if isinstance(catalog, dict) else None
         if xmp_ref is not None:
             stream = resolve1(xmp_ref)
-            if _decoded_size_ok(stream, MAX_XMP_BYTES):
+            if _stream_scan(stream, MAX_XMP_BYTES) is not None:
                 data = stream.get_data()[:MAX_XMP_BYTES]
                 text = " ".join(html_lib.unescape(_TAG_RE.sub(" ", data.decode("utf-8", "replace"))).split())
                 text, _ = _clean(text)
@@ -689,7 +980,13 @@ def _is_password_error(exc: BaseException) -> bool:
 
 
 def extract_pdf(data: bytes, name: str = "document.pdf", deadline: float | None = None) -> ExtractedDocument:
-    """Text layer, hidden text, metadata and OCR fallback of one PDF. Never raises."""
+    """Text layer, hidden text, metadata and OCR fallback of one PDF, read in a memory-limited
+    child process with a time limit (ARCHITECTURE 7c). Never raises."""
+    return _run_isolated("pdf", data, name, deadline)
+
+
+def _extract_pdf_local(data: bytes, name: str = "document.pdf", deadline: float | None = None) -> ExtractedDocument:
+    """:func:`extract_pdf` in the current process (the child process runs this)."""
     doc = ExtractedDocument(source=f"pdf:{name}", kind="pdf")
     budget = _Deadline(DOC_TIME_BUDGET, deadline)
     if pdfplumber is None:
@@ -791,6 +1088,7 @@ def _read_pdf_pages(pdf: Any, doc: ExtractedDocument, budget: _Deadline, rendere
     read = 0
     doctop = 0.0
     skipped_for_time = False
+    streams = _StreamBudget()
     for i, page_obj in enumerate(PDFPage.create_pages(pdf.doc)):
         if i >= MAX_PDF_PAGES:
             doc.note(f"only the first {MAX_PDF_PAGES} pages were read")
@@ -804,12 +1102,18 @@ def _read_pdf_pages(pdf: Any, doc: ExtractedDocument, budget: _Deadline, rendere
         except Exception:  # noqa: BLE001
             pass
         read += 1
-        if not _page_streams_ok(page_obj):
+        cost = streams.page_cost(page_obj)
+        if cost is None:
             doc.note(f"page {i + 1}: content too large, not read")
             doc.error = doc.error or "PDF page content too large (possible decompression bomb)"
             continue
+        if streams.total + cost > MAX_DOC_STREAM_BYTES:
+            doc.note(f"page {i + 1}: document content too large, the rest was not read")
+            doc.error = doc.error or "PDF content too large (possible decompression bomb)"
+            break
+        streams.total += cost
         try:
-            vis, hid, kinds, needs_ocr = _read_page(page, doc)
+            vis, hid, kinds, needs_ocr = _read_page(page, doc, renderer, i)
         except Exception as exc:  # noqa: BLE001
             if _is_password_error(exc):
                 raise
@@ -872,7 +1176,8 @@ def _read_pdf_pages(pdf: Any, doc: ExtractedDocument, budget: _Deadline, rendere
         doc.error = "PDF has no pages"
 
 
-def _read_page(page: Any, doc: ExtractedDocument) -> tuple[str, str, list[str], bool]:
+def _read_page(page: Any, doc: ExtractedDocument, renderer: "_PageRenderer | None" = None,
+               index: int = 0) -> tuple[str, str, list[str], bool]:
     """(visible text, hidden text, hidden kinds, needs OCR) for one page."""
     _layout_with_render_mode(page)
     chars = page.chars
@@ -885,12 +1190,22 @@ def _read_page(page: Any, doc: ExtractedDocument) -> tuple[str, str, list[str], 
     bg = _Backgrounds(page)
     hidden_ids: set[int] = set()
     kinds: list[str] = []
-    for idx, ch in enumerate(chars[:MAX_CHARS_PER_PAGE]):
+    over_images: list[dict[str, Any]] = []
+    for ch in chars[:MAX_CHARS_PER_PAGE]:
         kind = _hidden_kind(ch, (x0, top, x1, bottom), bg)
+        if kind == "?image":
+            over_images.append(ch)
+            continue
         if kind:
             hidden_ids.add(id(ch))  # hidden spaces too, so hidden words stay apart
             if kind not in kinds and (ch.get("text") or "").strip():
                 kinds.append(kind)
+    if over_images:
+        unseen = _check_over_images(page, index, over_images, renderer)
+        if unseen:
+            hidden_ids |= unseen
+            if "over-image" not in kinds:
+                kinds.append("over-image")
     over = {id(ch) for ch in chars[MAX_CHARS_PER_PAGE:]}
 
     def keep_visible(obj: dict[str, Any]) -> bool:
@@ -1008,7 +1323,13 @@ def _pypdf_fallback(data: bytes, doc: ExtractedDocument, error: str) -> None:
 # --- Images and OCR -----------------------------------------------------------------------------
 
 def extract_image(data: bytes, name: str = "image", deadline: float | None = None) -> ExtractedDocument:
-    """OCR an image attachment (every frame of a multi-page TIFF, up to the OCR cap)."""
+    """OCR an image attachment (every frame of a multi-page TIFF, up to the OCR cap), in a
+    memory-limited child process with a time limit (ARCHITECTURE 7c). Never raises."""
+    return _run_isolated("image", data, name, deadline)
+
+
+def _extract_image_local(data: bytes, name: str = "image", deadline: float | None = None) -> ExtractedDocument:
+    """:func:`extract_image` in the current process (the child process runs this)."""
     doc = ExtractedDocument(source=f"image:{name}", kind="image")
     budget = _Deadline(DOC_TIME_BUDGET, deadline)
     if _PILImage is None:
@@ -1169,3 +1490,268 @@ def _text_from_data(data: dict[str, list[Any]]) -> tuple[str, float]:
             weighted += conf * len(word)
     text = "\n".join(" ".join(lines[k]) for k in order)
     return text, (weighted / total if total else 0.0)
+
+
+# --- Process isolation (ARCHITECTURE 7c) ----------------------------------------------------------
+#
+# PDF and image extraction runs in child processes: a document that needs too much memory (a
+# decompression bomb the byte caps above did not catch, a pathological font or image) or too much
+# time is killed without touching the main process or the other emails. Children are started with
+# ``spawn`` (no copy of the parent's threads or locks), limited with RLIMIT_AS, and reused: a small
+# pool of at most ``DOC_WORKERS`` processes, each serving one document at a time. A child that was
+# killed, failed, or grew large is replaced.
+
+ISOLATE = True  # tests may turn this off to monkeypatch internals; never off in production
+DOC_TIMEOUT = 60.0  # wall-clock seconds per document in a child (the email deadline can shorten it)
+DOC_MEMORY_LIMIT = 700 * 1024 * 1024  # RLIMIT_AS of a child (bytes)
+DOC_WORKERS = max(1, min(4, int(os.environ.get("DOC_WORKERS", "2") or 2)))
+_RESULT_GRACE = 5.0  # seconds after the child's own time budget before it is killed
+_WORKER_MAX_JOBS = 200
+_WORKER_MAX_RSS_KB = 350 * 1024  # a child that grew past this is replaced after its document
+# Module limits handed to the child for each document (so a changed value applies there too).
+_LIMIT_NAMES = (
+    "MAX_PDF_PAGES", "MAX_OCR_PAGES", "DOC_TIME_BUDGET", "MIN_PAGE_TEXT_CHARS", "MIN_FONT_SIZE",
+    "MAX_TEXT_CHARS", "MAX_META_VALUE", "MAX_META_KEYS", "MAX_PAGE_STREAM_BYTES", "MAX_DOC_STREAM_BYTES",
+    "MAX_XMP_BYTES", "MAX_RECTS_FOR_BACKGROUND", "MAX_CHARS_PER_PAGE", "MAX_EMBEDDED_IMAGE_PIXELS",
+    "MAX_IMAGE_PIXELS", "OCR_MAX_PIXELS", "OCR_DPI", "OCR_TIMEOUT", "OCR_GOOD_CONFIDENCE",
+    "MAX_FORM_FIELDS", "MAX_ANNOTATIONS",
+)
+
+
+class _WorkerGone(Exception):
+    pass
+
+
+def _doc_state(doc: ExtractedDocument) -> dict[str, Any]:
+    return {f: getattr(doc, f) for f in doc.__dataclass_fields__}
+
+
+def _worker_entry(read_fd: int, write_fd: int, memory_limit: int) -> None:
+    """Entry point of a child process (``python -c``): serve documents over two pipes."""
+    from multiprocessing.connection import Connection
+
+    _worker_main(Connection(read_fd, writable=False), Connection(write_fd, readable=False), memory_limit)
+
+
+def _worker_main(inbox: Any, outbox: Any, memory_limit: int) -> None:
+    """Child process loop: one document per request, the answer as plain data."""
+    import resource
+
+    try:
+        if memory_limit > 0:
+            resource.setrlimit(resource.RLIMIT_AS, (memory_limit, memory_limit))
+    except Exception:  # noqa: BLE001 - not allowed: the time limit remains
+        pass
+    try:  # load the heavy modules once, before the first document
+        import pypdfium2  # noqa: F401
+        import pytesseract  # noqa: F401
+    except Exception:  # noqa: BLE001
+        pass
+    module = globals()
+    while True:
+        try:
+            job = inbox.recv()
+        except (EOFError, OSError):
+            return
+        except BaseException:  # noqa: BLE001 - MemoryError while reading the request
+            return
+        if job is None:
+            return
+        try:
+            kind, data, name, seconds, limits = job
+            for key, value in limits.items():
+                if key in _LIMIT_NAMES:
+                    module[key] = value
+            if _PILImage is not None:
+                _PILImage.MAX_IMAGE_PIXELS = module["MAX_IMAGE_PIXELS"]
+            deadline = time.monotonic() + max(0.5, float(seconds))
+            fn = _extract_pdf_local if kind == "pdf" else _extract_image_local
+            answer: tuple[Any, ...] = ("ok", _doc_state(fn(data, name, deadline=deadline)))
+        except BaseException as exc:  # noqa: BLE001 - MemoryError included: answer, then exit
+            answer = ("failed", type(exc).__name__)
+        job = data = None  # noqa: F841
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        try:
+            outbox.send(answer + (rss,))
+        except BaseException:  # noqa: BLE001 - the answer itself was too large to send
+            try:
+                outbox.send(("failed", "MemoryError", rss))
+            except BaseException:  # noqa: BLE001
+                return
+        if answer[0] == "failed" and answer[1] == "MemoryError":
+            return  # the heap may be damaged: start a fresh child next time
+
+
+_PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_CHILD_CODE = ("import sys; from agent.text_extract import _worker_entry; "
+               "_worker_entry(int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]))")
+
+
+class _Worker:
+    """One child process (``python -c``, so the parent's main module is never re-run)."""
+
+    def __init__(self) -> None:
+        import subprocess
+        import sys
+        from multiprocessing.connection import Connection
+
+        to_child_r, to_child_w = os.pipe()
+        from_child_r, from_child_w = os.pipe()
+        env = dict(os.environ)
+        env["PYTHONPATH"] = _PACKAGE_ROOT + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        env.setdefault("OMP_THREAD_LIMIT", "1")
+        try:
+            self.proc = subprocess.Popen(
+                [sys.executable, "-c", _CHILD_CODE, str(to_child_r), str(from_child_w), str(DOC_MEMORY_LIMIT)],
+                pass_fds=(to_child_r, from_child_w), env=env, cwd=_PACKAGE_ROOT,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, close_fds=True)
+        except BaseException:
+            for fd in (to_child_r, to_child_w, from_child_r, from_child_w):
+                os.close(fd)
+            raise
+        os.close(to_child_r)
+        os.close(from_child_w)
+        self.inbox = Connection(from_child_r, writable=False)
+        self.outbox = Connection(to_child_w, readable=False)
+        self.jobs = 0
+        self.healthy = True
+
+    def run(self, job: tuple[Any, ...], timeout: float) -> tuple[Any, ...]:
+        self.jobs += 1
+        try:
+            self.outbox.send(job)
+            if not self.inbox.poll(max(0.1, timeout)):
+                raise TimeoutError
+            answer = self.inbox.recv()
+        except TimeoutError:
+            self.kill()
+            raise
+        except (EOFError, OSError) as exc:
+            self.kill()
+            raise _WorkerGone(type(exc).__name__) from None
+        if not isinstance(answer, tuple) or len(answer) < 2:
+            self.kill()
+            raise _WorkerGone("bad answer")
+        rss = answer[-1]
+        if (answer[0] != "ok" or self.jobs >= _WORKER_MAX_JOBS
+                or (isinstance(rss, int) and rss > _WORKER_MAX_RSS_KB)):
+            self.healthy = False
+        return answer
+
+    def alive(self) -> bool:
+        return self.healthy and self.proc.poll() is None
+
+    def kill(self) -> None:
+        self.healthy = False
+        try:
+            if self.proc.poll() is None:
+                self.proc.kill()
+            self.proc.wait(2)
+        except Exception:  # noqa: BLE001
+            pass
+        for c in (self.inbox, self.outbox):
+            try:
+                c.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def stop(self) -> None:
+        try:
+            self.outbox.send(None)
+            self.proc.wait(2)
+        except Exception:  # noqa: BLE001
+            pass
+        self.kill()
+
+
+class _Pool:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.slots = threading.BoundedSemaphore(DOC_WORKERS)
+        self.idle: list[_Worker] = []
+
+    def take(self) -> _Worker:
+        with self.lock:
+            while self.idle:
+                w = self.idle.pop()
+                if w.alive():
+                    return w
+                w.kill()
+        return _Worker()
+
+    def give(self, w: _Worker) -> None:
+        if not w.alive():
+            w.kill()
+            return
+        with self.lock:
+            self.idle.append(w)
+
+    def shutdown(self) -> None:
+        with self.lock:
+            idle, self.idle = self.idle, []
+        for w in idle:
+            w.stop()
+
+
+_POOL = _Pool()
+
+
+def shutdown_workers() -> None:
+    """Stop the idle child processes (they also end with the main process)."""
+    _POOL.shutdown()
+
+
+def _run_isolated(kind: str, data: bytes, name: str, deadline: float | None) -> ExtractedDocument:
+    local = _extract_pdf_local if kind == "pdf" else _extract_image_local
+    if not ISOLATE:
+        return local(data, name, deadline=deadline)
+    source = f"{kind}:{name}"
+
+    def left() -> float:
+        t = DOC_TIMEOUT
+        if deadline is not None:
+            t = min(t, deadline - time.monotonic())
+        return t
+
+    def failed(message: str) -> ExtractedDocument:
+        doc = ExtractedDocument(source=source, kind=kind, error=message)
+        doc.note(message)
+        return doc
+
+    if left() <= 0:
+        return failed("document not read (time limit)")
+    wait = None if deadline is None else max(0.0, deadline - time.monotonic())
+    if not _POOL.slots.acquire(timeout=wait):
+        return failed("document not read (time limit)")
+    try:
+        budget = left()
+        if budget <= 0:
+            return failed("document not read (time limit)")
+        try:
+            worker = _POOL.take()
+        except Exception as exc:  # noqa: BLE001 - cannot start a child (pids limit...): read it here
+            log.warning("document worker unavailable (%s); reading in process", type(exc).__name__)
+            return local(data, name, deadline=time.monotonic() + budget)
+        limits = {k: globals()[k] for k in _LIMIT_NAMES}
+        # The child stops itself at ``budget`` (and returns what it read); it is killed if it has
+        # not answered shortly after.
+        try:
+            answer = worker.run((kind, bytes(data), name, budget, limits), budget + _RESULT_GRACE)
+        except TimeoutError:
+            log.warning("document extraction killed after %.0f s", budget + _RESULT_GRACE)
+            return failed("document could not be read (time limit, extraction stopped)")
+        except _WorkerGone:
+            log.warning("document extraction process ended (memory limit or crash)")
+            return failed("document could not be read (too much memory, extraction stopped)")
+        _POOL.give(worker)
+        if answer[0] != "ok":
+            if answer[1] == "MemoryError":
+                return failed("document could not be read (too much memory)")
+            return failed(f"unreadable attachment: {answer[1]}")
+        state = answer[1]
+        try:
+            return ExtractedDocument(**state)
+        except TypeError:
+            return failed("document could not be read (bad worker answer)")
+    finally:
+        _POOL.slots.release()

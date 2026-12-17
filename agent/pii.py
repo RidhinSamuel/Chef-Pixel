@@ -69,9 +69,13 @@ class Known(set):
     """The set of known personal values of one email (a ``set[str]``), plus the words of company
     names, which are never treated as a person's name on their own."""
 
-    def __init__(self, values: Iterable[str] = (), company_words: Iterable[str] = ()) -> None:
+    def __init__(self, values: Iterable[str] = (), company_words: Iterable[str] = (),
+                 weak: Iterable[str] = ()) -> None:
         super().__init__(v for v in values if isinstance(v, str))
         self.company_words: set[str] = {_fold(w) for w in company_words if w}
+        # Names found only as "<first name> <Capitalised>" pairs: redacted as a whole, never word by
+        # word (their parts are often ordinary words: "Rose", "Marine").
+        self.weak: set[str] = {_fold(_norm_space(w)) for w in weak if isinstance(w, str)}
 
 
 # ------------------------------------------------------------------------------------------------
@@ -283,15 +287,20 @@ _CAP_PAIR_RE = re.compile(r"\b([A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ'’-]{1,30})[ \t]+(
 _NAME_TOKEN_RE = re.compile(r"[A-ZÀ-ÖØ-Þ][\w'’.-]{0,30}")
 
 
+_PARTICLES = frozenset("le la de du des van von der den da di del della dos ben el al st".split())
+
+
 def _clean_name(candidate: str, company_words: set[str]) -> str | None:
     tokens = [t.strip(".,;:()'’\"") for t in candidate.split()]
     tokens = [t for t in tokens if t]
     if not 2 <= len(tokens) <= 4:
         return None
-    for t in tokens:
+    for i, t in enumerate(tokens):
+        f = _fold(t).rstrip(".")
+        if 0 < i < len(tokens) - 1 and f in _PARTICLES:
+            continue  # "Gwenaelle Le Goff", "Jan van der Berg"
         if not _NAME_TOKEN_RE.fullmatch(t) or any(ch.isdigit() for ch in t) or "_" in t:
             return None
-        f = _fold(t).rstrip(".")
         if f in NOT_NAME_WORDS or f in LEGAL_FORMS:
             return None
     if all(_fold(t).rstrip(".") in company_words for t in tokens):
@@ -328,8 +337,27 @@ def _signature_names(text: str, company_words: set[str]) -> set[str]:
 
 
 def names_in_text(text: str, company_words: set[str]) -> set[str]:
-    """Person-like names: signature lines, names after an honorific or a label, and "<known first
-    name> <Capitalised>" pairs. Over-collects on purpose."""
+    """Person-like names: signature lines, names after an honorific or a label, forwarded header
+    lines, greetings, the lines just before a contact line, and "<known first name> <Capitalised>"
+    pairs. Over-collects on purpose."""
+    strong, weak = _names_in_text(text, company_words)
+    return strong | weak
+
+
+_FWD_HEADER_RE = re.compile(
+    r"(?im)^[ \t>*]*(?:de|from|[àa]|to|cc|bcc|envoy[ée] par|sent by|exp[ée]diteur|sender|reply-to|"
+    r"r[ée]pondre [àa]|destinataire)[ \t]*:[ \t]*(.{1,300})$")
+_GREETING_RE = re.compile(
+    r"(?im)^[ \t>]*(?:dear|hello|hi|bonjour|bonsoir|cher|ch[èe]re|chers|salut|good (?:morning|afternoon))"
+    r"[ \t]+((?:[A-ZÀ-ÖØ-Þ][\w'’-]{1,30}\.?[ \t]*){1,3})[ \t]*[,!:]")
+_CONTACT_LINE_RE = re.compile(
+    r"(?i)(?:\b(?:t[ée]l|t[ée]l[ée]phone|phone|mobile|portable|gsm|fax|mob|cell|e-?mail|courriel)\b|@|"
+    r"(?:\+|\b0)\d[\d .\-()]{7,}\d)")
+_AMOUNT_RE = re.compile(r"\d[\d  .,]*[.,]\d{2}\b")
+
+
+def _names_in_text(text: str, company_words: set[str]) -> tuple[set[str], set[str]]:
+    """(names, weak names): weak ones come only from a first-name list pair."""
     text = text[:400_000]
     out = _signature_names(text, company_words)
     for m in _HONORIFIC_RE.finditer(text):
@@ -342,12 +370,65 @@ def names_in_text(text: str, company_words: set[str]) -> set[str]:
             if len(single) >= 3 and _is_word_ok(single, company_words) and single[:1].isupper() \
                     and _TITLE_RE.match(m.group(0)):
                 out.add(single)
-    for m in _CAP_PAIR_RE.finditer(text):
-        if _fold(m.group(1)) in FIRST_NAMES:
-            name = _clean_name(m.group(0), company_words)
+    # Forwarded or quoted header blocks in a body: "De : Ngozi Okafor <n.okafor@...>".
+    for m in _FWD_HEADER_RE.finditer(text):
+        try:
+            pairs = getaddresses([m.group(1)])
+        except Exception:  # noqa: BLE001
+            pairs = []
+        if "@" not in m.group(1):
+            pairs = [(m.group(1), "")]  # "From: Zbigniew Kowalski" (no address)
+        for name, _addr in pairs:
+            name = _norm_space(re.split(r"[\[(;]", name.replace('"', " "))[0])
+            if name and "@" not in name:
+                cleaned = _clean_name(name, company_words)
+                if cleaned:
+                    out.add(cleaned)
+    # Greetings: "Dear Ngozi," "Bonjour Jean Martin,".
+    for m in _GREETING_RE.finditer(text):
+        toks = [t.strip(".") for t in m.group(1).split()]
+        toks = [t for t in toks if _fold(t) not in NOT_NAME_WORDS and _fold(t) not in _TITLE_WORDS]
+        if len(toks) >= 2:
+            name = _clean_name(" ".join(toks), company_words)
             if name:
                 out.add(name)
-    return out
+        elif len(toks) == 1 and _is_word_ok(toks[0], company_words):
+            out.add(toks[0])
+    # A contact block without a closing word: the 1-3 lines just before a phone or email line.
+    lines = text.splitlines()
+    for i, line in enumerate(lines[:20_000]):
+        if not _CONTACT_LINE_RE.search(line):
+            continue
+        for prev in reversed(lines[max(0, i - 3):i]):
+            if not prev.strip():
+                break
+            if _CONTACT_LINE_RE.search(prev):
+                continue
+            cand = re.split(r"[,|/–—]| - ", prev.strip())[0]
+            name = _clean_name(cand, company_words)
+            if name:
+                out.add(name)
+    weak: set[str] = set()
+    for line in text.splitlines()[:50_000]:
+        if _AMOUNT_RE.search(line):
+            continue  # a line with amounts is an invoice line: "Marine Grade Plywood ... 45,00"
+        for m in _CAP_PAIR_RE.finditer(line):
+            if _fold(m.group(1)) not in FIRST_NAMES:
+                continue
+            after = line[m.end():m.end() + 40]
+            if re.match(r"[ \t]+(?:[A-ZÀ-ÖØ-Þ][\w'’-]+|\d)", after):
+                continue  # "Rose Gold Finish Hinge", "Victoria Station 2": a longer product name
+            from .vocab import is_allowed
+
+            if is_allowed(m.group(2)):
+                continue  # "Marine Grade": the second word is an invoice word
+            name = _clean_name(m.group(0), company_words)
+            if name and name not in out:
+                weak.add(name)
+    return out, weak
+
+
+_TITLE_WORDS = frozenset("m mm mme mlle mr mrs ms dr me pr monsieur madame mademoiselle sir miss".split())
 
 
 _ROLE_LOCALS = frozenset("""
@@ -399,7 +480,37 @@ _PHONE_LABEL_RE = re.compile(
     r"standard|whatsapp|t)\b\.?[ \t]*[:.]?[ \t]*(\(?\+?\d[\d \t().\-/]{5,22}\d)")
 _DATE_START_RE = re.compile(r"^\(?\d{1,4}[./\-]\d{1,2}[./\-]\d{2,4}")
 _LONG_DIGITS_RE = re.compile(r"(?<![\w.,])\d{9,}(?![\w]|[.,]\d)")
-_GROUPED_DIGITS_RE = re.compile(r"(?<![\w.,])\d{4}(?:[ \t\-]\d{4}){2,}(?:[ \t\-]\d{1,4})?(?![\w])")
+_GROUPED_DIGITS_RE = re.compile(r"(?<![\w.,])\d{4}(?:[ \-]\d{4}){3,}(?:[ \-]\d{1,4})?(?![\w])")
+_SPOKEN_EMAIL_RE = re.compile(
+    r"(?i)(?<![\w.])[a-z0-9][\w.+\-]{0,63}[ \t]+(?:at|arobase)[ \t]+[a-z0-9][\w\-]{0,62}"
+    r"(?:[ \t]+(?:dot|point)[ \t]+[a-z0-9][\w\-]{0,62}){1,6}\b")
+
+
+def _spoken_email(s: str) -> str:
+    """``ngozi.okafor at example dot com`` -> ``ngozi.okafor@example.com``."""
+    s = re.sub(r"(?i)[ \t]+(?:at|arobase)[ \t]+", "@", s, count=1)
+    return re.sub(r"(?i)[ \t]+(?:dot|point)[ \t]+", ".", s)
+
+
+def _business_number(text: str, start: int) -> bool:
+    """A number after a business label (``N° de commande : 0450001234``, ``PO``, ``SIRET``) on the
+    same line, or in a cell under such a label on the line above, with no personal label (phone,
+    account, IBAN) on either line: a reference, not a phone or an account."""
+    line_start = text.rfind("\n", 0, start) + 1
+    line_before = text[max(line_start, start - 40):start]
+    if _PERSONAL_LABEL_RE.search(line_before):
+        return False
+    if _BUSINESS_LABEL_RE.search(line_before):
+        return True
+    if line_before.strip() and not re.search(r"[|;\t]|  ", line_before):
+        return False  # other words before it on the line: no table cell
+    prev_end = line_start - 1
+    if prev_end <= 0:
+        return False
+    prev = text[text.rfind("\n", 0, prev_end) + 1:prev_end][-300:]
+    return bool(re.search(r"(?i)\b(?:po|p\.o\.|purchase order|bon de commande|commande|order|n° de commande|"
+                          r"order (?:no|number)|r[ée]f[ée]rence|ref|invoice|facture|siret|siren)\b", prev)) \
+        and not _PERSONAL_LABEL_RE.search(prev)
 _BUSINESS_LABEL_RE = re.compile(
     r"(?i)\b(?:facture|invoice|inv|avoir|credit note|commande|order|po|p\.o\.|bon|ref|r[ée]f[ée]rence|reference|"
     r"n°|no|nr|num[ée]ro|number|siret|siren|tva|vat|eori|duns|ein|tax id|client|customer|article|item|sku|"
@@ -497,13 +608,15 @@ def pattern_values(text: str) -> dict[str, set[str]]:
     text = text[:2_000_000]
     for m in _EMAIL_RE.finditer(text):
         out["email"].add(m.group(0).strip(".'"))
+    for m in _SPOKEN_EMAIL_RE.finditer(text):
+        out["email"].add(_spoken_email(m.group(0)))
     for start, end, n in _iban_matches(text):
         if n:
             out["iban"].add(text[start:_alnum_end(text, start, end, n)])
     for rx, intl in ((_PHONE_INTL_RE, True), (_PHONE_NAT_RE, False), (_PHONE_US_RE, False)):
         for m in rx.finditer(text):
             s = m.group(0).strip()
-            if _DATE_START_RE.match(s) or not _phone_digits_ok(s, intl):
+            if _DATE_START_RE.match(s) or not _phone_digits_ok(s, intl) or _business_number(text, m.start()):
                 continue
             out["phone"].add(s)
     for m in _PHONE_LABEL_RE.finditer(text):
@@ -547,6 +660,7 @@ def _texts_of(email: Any, documents: Iterable[Any] | None) -> list[str]:
         name = getattr(a, "filename", "")
         if name:
             texts.append(name)
+            texts.append(_split_filename(name))
     for d in documents or []:
         for attr in ("visible_text", "hidden_text"):
             v = getattr(d, attr, "")
@@ -616,9 +730,18 @@ def collect_known(email: Any, erp_vendors: Iterable[dict[str, Any]] | None = Non
             author = (getattr(d, "metadata", None) or {}).get("Author", "")
             if isinstance(author, str) and _looks_like_person(author, cw):
                 add(author)
-        for t in texts:
-            for name in names_in_text(t, cw):
+        weak: set[str] = set()
+        for a in getattr(email, "attachments", None) or []:
+            for name in _filename_names(getattr(a, "filename", "") or "", cw):
                 add(name)
+                weak.add(name)
+        for t in texts:
+            strong_names, weak_names = _names_in_text(t, cw)
+            for name in strong_names:
+                add(name)
+            for name in weak_names:
+                add(name)
+                weak.add(name)
             found = pattern_values(t)
             for kind in ("email", "phone", "iban"):
                 for v in found[kind]:
@@ -628,12 +751,77 @@ def collect_known(email: Any, erp_vendors: Iterable[dict[str, Any]] | None = Non
                         if local_name:
                             add(local_name)
         if use_local_model:
-            joined = "\n\n".join(t for t in texts if t)
+            joined = "\n\n".join(t for t in _texts_for_model(email, documents) if t)
             for name in find_person_names(joined, exclude_words=cw):
                 add(name)
+                weak.discard(name)
     except Exception as exc:  # noqa: BLE001 - never lose what was collected so far
         log.warning("collect_known incomplete: %s", type(exc).__name__)
-    return Known(values, cw)
+        weak = locals().get("weak", set())
+    strong = {v for v in values if _norm_space(v) not in weak}
+    return Known(values, cw, weak={v for v in values if v not in strong})
+
+
+# Headers that can hold a person's name (technical ones such as Received or DKIM cannot).
+_NAME_HEADERS = ("From", "To", "Cc", "Reply-To", "Sender", "Subject", "Forwarded-From", "X-Original-From",
+                 "Disposition-Notification-To", "Organization", "X-Sender")
+
+
+def _texts_for_model(email: Any, documents: Iterable[Any] | None) -> list[str]:
+    """The texts the local name finder reads: name-bearing headers, attachment file names, each
+    document once (the body document replaces the raw body parts), metadata."""
+    texts: list[str] = []
+    headers = getattr(email, "headers", None) or {}
+    for h in _NAME_HEADERS:
+        v = headers.get(h)
+        if isinstance(v, str) and v:
+            texts.append(f"{h}: {v}")
+    for a in getattr(email, "attachments", None) or []:
+        name = getattr(a, "filename", "")
+        if name:
+            texts.append(_split_filename(name))
+    docs = list(documents or [])
+    if not any(getattr(d, "source", "") == "body" for d in docs):
+        for attr in ("text_body", "html_visible_text", "html_hidden_text"):
+            v = getattr(email, attr, "")
+            if isinstance(v, str) and v:
+                texts.append(v)
+    for d in docs:
+        for attr in ("visible_text", "hidden_text"):
+            v = getattr(d, attr, "")
+            if isinstance(v, str) and v:
+                texts.append(v)
+        for k, v in (getattr(d, "metadata", None) or {}).items():
+            if isinstance(v, str) and v and k != "XMP":
+                texts.append(f"{k}: {v}")
+    return texts
+
+
+def _filename_names(filename: str, company_words: set[str]) -> list[str]:
+    """Runs of 2-3 capitalised words in a file name that are neither invoice words nor company
+    words: ``Facture_Zbigniew_Kowalski_2026.pdf`` -> ``Zbigniew Kowalski``."""
+    from .vocab import is_allowed
+
+    out: list[str] = []
+    run: list[str] = []
+    for tok in re.split(r"[_\-.\s]+", filename[:300]) + [""]:
+        f = _fold(tok)
+        if tok[:1].isupper() and tok.isalpha() and len(tok) >= 2 and not is_allowed(tok) \
+                and f not in NOT_NAME_WORDS and f not in company_words and f not in LEGAL_FORMS:
+            run.append(tok)
+            continue
+        if 2 <= len(run) <= 3:
+            out.append(" ".join(run))
+        run = []
+    return out
+
+
+def _split_filename(name: str) -> str:
+    """``Facture_Ngozi-Okafor_2026.pdf`` -> ``Facture Ngozi Okafor 2026 pdf``."""
+    return " ".join(t for t in re.split(r"[_\-.\s]+", name) if t)
+
+
+MAX_LOCAL_NAME_CHARS = 200_000  # about 35 local calls at most per email
 
 
 def find_person_names(text: str, exclude_words: Iterable[str] = ()) -> list[str]:
@@ -659,8 +847,9 @@ def find_person_names(text: str, exclude_words: Iterable[str] = ()) -> list[str]
               "required": ["names"]}
     folded_text = _fold(text)
     out: list[str] = []
-    chunk = 6000
-    for start in range(0, min(len(text), 3 * chunk), chunk):
+    chunk, overlap = 6000, 300
+    # The whole text, in overlapping chunks (a name across a boundary is read whole in one of them).
+    for start in range(0, min(len(text), MAX_LOCAL_NAME_CHARS), chunk - overlap):
         part = text[start:start + chunk]
         result = llm.local_json(system, part, schema, max_tokens=400)
         names = result.get("names") if isinstance(result, dict) else None
@@ -755,6 +944,7 @@ class Redactor:
     def __init__(self, known: Iterable[str] | None = None, mapping: dict[str, str] | None = None) -> None:
         known = known if known is not None else set()
         self.company_words: set[str] = set(getattr(known, "company_words", set()) or set())
+        weak: set[str] = set(getattr(known, "weak", set()) or set())
         self.mapping: dict[str, str] = dict(mapping or {})
         self._by_key: dict[tuple[str, str], str] = {}
         self._counts: dict[str, int] = {k: 0 for k in _NUMBERED}
@@ -823,7 +1013,7 @@ class Redactor:
                     rev = _compact(" ".join(reversed(toks)))
                     if len(rev) >= 6:
                         need("compact", rev, "PERSON", canon)
-                for part in _name_parts(value, self.company_words):
+                for part in ([] if folded in weak else _name_parts(value, self.company_words)):
                     self._add_word(_fold(part).strip(".-'’"), canon)
             else:  # a single name part
                 if _is_word_ok(value, self.company_words):
@@ -942,6 +1132,8 @@ class Redactor:
             spans.append((m.start(), m.end(), "EMAIL", m.group(0)))
         for m in _OBFUSCATED_EMAIL_RE.finditer(text):
             spans.append((m.start(), m.end(), "EMAIL", m.group(0)))
+        for m in _SPOKEN_EMAIL_RE.finditer(text):
+            spans.append((m.start(), m.end(), "EMAIL", _spoken_email(m.group(0))))
         for start, end, n in _iban_matches(text):
             if n:
                 e = _alnum_end(text, start, end, n)
@@ -970,7 +1162,8 @@ class Redactor:
         for rx, intl in ((_PHONE_INTL_RE, True), (_PHONE_NAT_RE, False), (_PHONE_US_RE, False)):
             for m in rx.finditer(text):
                 s = m.group(0)
-                if _DATE_START_RE.match(s.strip()) or not _phone_digits_ok(s, intl):
+                if _DATE_START_RE.match(s.strip()) or not _phone_digits_ok(s, intl) or \
+                        _business_number(text, m.start()):
                     continue
                 spans.append((m.start(), m.end(), "PHONE", s.strip()))
         for m in _PHONE_LABEL_RE.finditer(text):
@@ -979,9 +1172,7 @@ class Redactor:
                 spans.append((m.start(1), m.end(1), "PHONE", s.strip()))
         for rx in (_LONG_DIGITS_RE, _GROUPED_DIGITS_RE):
             for m in rx.finditer(text):
-                before = text[max(0, m.start() - 30):m.start()]
-                line_before = before.rsplit("\n", 1)[-1]
-                if _BUSINESS_LABEL_RE.search(line_before) and not _PERSONAL_LABEL_RE.search(line_before):
+                if _business_number(text, m.start()):
                     continue  # "Order 4500012345", "SIRET 12345678900012": business references
                 spans.append((m.start(), m.end(), "ACCOUNT", m.group(0)))
         for m in _BLOB_RE.finditer(text):
@@ -1153,6 +1344,7 @@ class _Gate:
 
     def __init__(self, known: Iterable[str]) -> None:
         company_words: set[str] = set(getattr(known, "company_words", set()) or set())
+        weak: set[str] = set(getattr(known, "weak", set()) or set())
         self.forms: list[tuple[str, str, str, str]] = []  # (kind, form, needle, where)
         seen: set[tuple[str, str]] = set()
 
@@ -1181,7 +1373,7 @@ class _Gate:
                     rev = _compact(" ".join(reversed(toks)))
                     if len(rev) >= 6:
                         add(k, "reversed", rev, "compact")
-                for part in _name_parts(value, company_words):
+                for part in ([] if folded in weak else _name_parts(value, company_words)):
                     add(k, "word", _fold(part).strip(".-'’"), "word")
             elif k == "phone":
                 digits = _digits(value)
@@ -1318,3 +1510,99 @@ def assert_clean(payload: str, known: Iterable[str] | None = None) -> None:
     if hits:
         kind, form = hits[0]
         raise PiiLeak(kind, form)
+
+
+# ------------------------------------------------------------------------------------------------
+# Deny-by-default masking for cloud payloads (ARCHITECTURE 7b)
+# ------------------------------------------------------------------------------------------------
+
+_MASK_TOKEN_RE = re.compile(
+    r"(\[(?:[A-Z]+_\d{1,4}|W\d{1,5}|SIGNATURE|BLOB|REDACTED)\])|([^\W_]+(?:[\-/.][^\W_]+)*)")
+_LETTER_RUN_RE = re.compile(r"[^\W\d_]+")
+_UNMASK_RE = re.compile(r"\[(?:W\d{1,5}|[A-Z]+_\d{1,4})\]")
+
+
+def _code_kept(token: str) -> bool:
+    """An alphanumeric token holding a digit (invoice / PO reference, VAT id, date, amount) is sent
+    as it is, unless it has an IBAN shape or a letter run that is not a short code or a known word
+    (``jdupont75``)."""
+    from .vocab import is_allowed
+
+    compact = _compact(token)
+    if _IBAN_SHAPE_RE.fullmatch(compact) and compact[:2].upper() in _IBAN_LENGTHS:
+        return False
+    for run in _LETTER_RUN_RE.findall(token):
+        if len(run) > 3 and not is_allowed(run):
+            return False
+    return True
+
+
+def mask_for_cloud(text: str, known: Iterable[str] | None = None,
+                   mapping: dict[str, str] | None = None) -> tuple[str, dict[str, str]]:
+    """The only text a cloud model may receive (ARCHITECTURE 7b): typed redaction first
+    (:func:`redact`), then every alphabetic word that is not in the allow-list vocabulary
+    (``agent/vocab.py``) is replaced with a stable ``[Wn]`` placeholder. Numbers, amounts, dates,
+    punctuation, currency, ``%``, VAT ids and reference codes are kept. Returns ``(masked, mapping)``
+    (placeholder -> original, local only); pass the mapping back in to keep placeholders stable
+    across the texts of one email. Fails closed: an error returns ``("", mapping)``."""
+    from .vocab import is_allowed
+
+    mapping = dict(mapping or {})
+    if not isinstance(text, str) or not text:
+        return "", mapping
+    try:
+        redacted, mapping = redact(text, known if known is not None else Known(), mapping)
+        if redacted == "[REDACTED]":
+            return "", mapping
+        by_word: dict[str, str] = {}
+        n = 0
+        for ph, val in mapping.items():
+            m = re.fullmatch(r"\[W(\d+)\]", ph)
+            if m:
+                n = max(n, int(m.group(1)))
+                by_word[_fold(val)] = ph
+
+        def mask_word(word: str) -> str:
+            nonlocal n
+            key = _fold(word)
+            ph = by_word.get(key)
+            if ph is None:
+                n += 1
+                ph = f"[W{n}]"
+                by_word[key] = ph
+                mapping[ph] = word
+            return ph
+
+        def repl(m: re.Match[str]) -> str:
+            if m.group(1):
+                return m.group(1)  # a placeholder already
+            tok = m.group(2)
+            if any(ch.isdigit() for ch in tok):
+                return tok if _code_kept(tok) else mask_word(tok)
+            parts = re.split(r"([\-/.])", tok)
+            out = []
+            for p in parts:
+                if not p or p in "-/." or len(p) == 1 or is_allowed(p):
+                    out.append(p)
+                else:
+                    out.append(mask_word(p))
+            return "".join(out)
+
+        return _MASK_TOKEN_RE.sub(repl, redacted), mapping
+    except Exception as exc:  # noqa: BLE001 - fail closed: nothing to send
+        log.warning("masking failed: %s", type(exc).__name__)
+        return "", mapping
+
+
+def unmask(value: Any, mapping: dict[str, str]) -> Any:
+    """Restore placeholders (``[W3]``, ``[PERSON_1]``...) in a model answer, locally. Strings are
+    restored, lists and dicts recursively, anything else is returned as it is."""
+    if not mapping:
+        return value
+    if isinstance(value, str):
+        return _UNMASK_RE.sub(lambda m: mapping.get(m.group(0), m.group(0)), value)
+    if isinstance(value, list):
+        return [unmask(v, mapping) for v in value]
+    if isinstance(value, dict):
+        return {k: unmask(v, mapping) for k, v in value.items()}
+    return value

@@ -1,6 +1,6 @@
 # T08 Model client layer: relay, budget, concurrency, retries
 
-Status: done (pending review)
+Status: reworked after the phase 2 review (pending review)
 Depends on: T02, T07 (gate; stub `assert_clean` until T07 lands)
 
 ## Goal
@@ -76,3 +76,17 @@ Callers ask for a tier (`fast` or `strong`), never a provider or model name.
   (the relay counts both). Relay clients use `trust_env=False`; the Gemini client honours proxy variables.
 - Logged per call: model, status, tokens, units, latency; never content or keys.
 - Tests use `httpx.MockTransport` and an in-process `eval/fake_relay.py` server (no leaks, no refusals).
+
+### Rework after the phase 2 review (m5, m6, 7b)
+- 7b: `cloud_json` refuses (returns `None`, nothing sent) when `known_pii` is `None`; pass an empty
+  set when nothing is known.
+- m5: a 200 that cannot be read (HTML, truncated JSON, binary, not an object) is charged its worst case.
+- m6: `gemini_schema` emits only Gemini-valid schemas: an object without properties becomes a STRING
+  of JSON text (decoded back by `gemini_restore` in the answer), enums only on STRING (others listed
+  in the description), no empty enum, `format` only when it matches the type, local `$ref` resolved,
+  `const` as a one-value enum. `thinkingConfig.thinkingBudget` is 0 for non-Pro models and 512 for
+  Pro, added on top of `maxOutputTokens` (and reserved in the budget) so thinking cannot use the
+  answer's tokens.
+- Contested: `tests/review/test_review_phase2_llm.py::test_answered_but_unreadable_200_is_charged_its_worst_case`
+  (3 cases) calls `cloud_json` without `known_pii`, which 7b now refuses before sending. With
+  `known_pii=set()` the same cases pass (`tests/test_llm.py::test_unreadable_200_is_charged_its_worst_case`).

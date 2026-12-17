@@ -9,10 +9,13 @@ Order of evidence:
    of) the domain of the vendor's email. Free-mail domains and domains shared by several vendors are
    only matched by the exact address. Lookalike domains (``aciers-durand.example`` for
    ``aciers.example``, homoglyphs, ``xn--``) never match.
-3. The vendor name, normalised (case, accents, punctuation, legal forms removed), equals a name
-   candidate: the document's vendor name, the sender's display name, the first lines of the
-   documents, the PDF author.
-4. A fuzzy name match above a high threshold, unique, and only when nothing else contradicts it.
+3. A name alone (normalised equality with the document's vendor name, the sender's display name,
+   the first lines of the documents, the PDF author; or a unique fuzzy match above a high
+   threshold) does NOT make the vendor known (ARCHITECTURE 7d): the result is ``unknown`` with the
+   candidate in ``Resolution.candidate`` and the notes.
+
+A VAT match from a free-mail address, or under another company's name, is a conflict
+(``conflict=True``): the policy chooses ``review``.
 
 When kinds of evidence point to different vendors the strongest one wins (VAT, then sender, then
 name) and a note is added (``ExtractedDoc.notes`` and the returned notes) so the policy can choose
@@ -55,10 +58,14 @@ yandex.ru mail.com mail.ru qq.com 163.com fastmail.com hey.com
 @dataclass
 class Resolution:
     vendor: dict[str, Any] | None
-    how: str  # vat | email | domain | name | fuzzy | unknown
+    how: str  # vat | email | domain | unknown
     notes: list[str] = field(default_factory=list)
-    conflict: bool = False  # two kinds of evidence point to different vendors
+    conflict: bool = False  # the evidence disagrees (policy: review)
     lookalike: bool = False  # the sender domain imitates a vendor's domain
+    # A vendor whose name alone matches (ARCHITECTURE 7d: not enough to know the vendor). Never
+    # used to fill vendor_id; for the reason and for T13.
+    candidate: dict[str, Any] | None = None
+    candidate_how: str = ""  # name | fuzzy
 
 
 # ------------------------------------------------------------------------------------------------
@@ -142,21 +149,55 @@ def _doc_texts(email: Any, documents: Iterable[Any] | None) -> list[str]:
     return texts
 
 
+# Words that introduce a tax id on a document (a bare number is only taken for a tax id after one).
+_TAX_LABEL_RE = re.compile(
+    r"(?i)(?:\b(?:tva|vat|ein|fein|tin|tax|taxpayer|federal|employer|ust|uid|steuer\w*|nif|cif|nipc|iva|"
+    r"btw|abn|gst|hst|siren|siret|identification|id|n°|no|nr|number|num[ée]ro)\b|#)[^\n]{0,25}$")
+
+
+def _vat_core(vat: str) -> str:
+    """The id without its country code and scheme letters: ``US-EIN-04-1234567`` -> ``041234567``,
+    ``FR36345678908`` -> ``36345678908``, ``GB123456782`` -> ``123456782``."""
+    m = re.match(r"^[A-Z]{2}(?:(?:EIN|TIN|FEIN|VAT|TVA|UST|UID|ABN|GST|IVA|NIF|CIF|BTW)(?=\d))?", vat)
+    return vat[m.end():] if m else vat
+
+
 def _vat_ids(vendors: list[dict[str, Any]], extracted: Any, texts: list[str]) -> set[Any]:
+    """Vendors whose VAT / tax id is printed: the full id anywhere (separators ignored), or its
+    usual printed form without the country code and scheme (``EIN: 04-1234567`` for the ERP's
+    ``US-EIN-04-1234567``) after a tax label on the same line (a 9-digit number alone could be
+    anything)."""
     ids: set[Any] = set()
     printed = normalise_vat(getattr(extracted, "vendor_vat", None) or "")
     for v in vendors:
         vat = normalise_vat(v.get("vat") or "")
         if len(vat) < 6:
             continue
-        if printed and (printed == vat or (vat[:2].isalpha() and printed == vat[2:] and len(printed) >= 9)):
+        core = _vat_core(vat)
+        short_ok = core != vat and len(core) >= 8 and sum(c.isdigit() for c in core) >= 8
+        printed_core = _vat_core(printed) if printed else ""
+        if printed and (printed == vat or (short_ok and printed_core == core)):
             ids.add(v["id"])
             continue
-        pats = [_vat_pattern(vat)]
-        if vat[:2].isalpha() and vat[2:].isdigit() and len(vat) - 2 >= 9:
-            pats.append(_vat_pattern(vat[2:]))  # "TVA : 36 345 678 908" without the country code
-        for pat in pats:
-            if pat is not None and any(pat.search(t) for t in texts):
+        full = _vat_pattern(vat)
+        if full is not None and any(full.search(t) for t in texts):
+            ids.add(v["id"])
+            continue
+        if not short_ok:
+            continue
+        short = _vat_pattern(core)
+        legacy_unlabelled = vat[:2].isalpha() and vat[2:].isdigit() and len(core) >= 9
+        for t in texts:
+            if short is None:
+                break
+            hit = False
+            for m in short.finditer(t):
+                # "TVA : 36 345 678 908": FR/GB-style ids without the country code are accepted as
+                # before; scheme ids (EIN) need a tax label before them on the line.
+                if legacy_unlabelled or _TAX_LABEL_RE.search(t[max(0, m.start() - 40):m.start()]):
+                    hit = True
+                    break
+            if hit:
                 ids.add(v["id"])
                 break
     return ids
@@ -345,11 +386,21 @@ def resolve_ex(client: str, email: Any, extracted: Any = None, erp: Any = None,
             return Resolution(None, "unknown", notes, conflict=True, lookalike=bool(lookalike))
         vid = next(iter(vat_ids))
         conflict = False
+        free_mail = bool(addresses) and all(_domain(a) in FREE_MAIL for a in addresses)
+        if free_mail and not sender_ids:
+            conflict = True
+            notes.append(f"vendor evidence conflict: the VAT number is {name_of(vid)}'s but the email comes "
+                         "from a free-mail address")
+        other_name = _other_company_name(by_id[vid], extracted, vendors)
+        if other_name:
+            conflict = True
+            notes.append(f"vendor evidence conflict: the VAT number is {name_of(vid)}'s but the document "
+                         "names another company")
         if sender_ids and vid not in sender_ids:
             conflict = True
             notes.append(f"vendor evidence conflict: the VAT number says {name_of(vid)}, the sender address "
                          f"says {name_of(next(iter(sender_ids)))}")
-        elif not sender_ids:
+        elif not sender_ids and not free_mail:
             notes.append("the sender address is not the vendor's known address or domain")
         if lookalike:
             notes.append("the sender domain looks like a vendor's domain but is not it")
@@ -372,20 +423,40 @@ def resolve_ex(client: str, email: Any, extracted: Any = None, erp: Any = None,
         notes.append("the sender domain looks like a vendor's domain but is not it; vendor left unknown")
         return Resolution(None, "unknown", notes, lookalike=True)
 
+    # ARCHITECTURE 7d: a name (exact or close) is not enough to know the vendor: unknown vendor,
+    # with the candidate noted for the reason.
     if len(name_ids) == 1:
         vid = next(iter(name_ids))
-        notes.append("vendor matched by name only; the sender address is not the vendor's")
-        return Resolution(by_id[vid], "name", notes)
+        notes.append(f"unknown vendor: the name matches {name_of(vid)} but neither its VAT number nor its "
+                     "email address or domain does")
+        return Resolution(None, "unknown", notes, candidate=by_id[vid], candidate_how="name")
     if len(name_ids) > 1:
-        notes.append("several vendor names match")
-        return Resolution(None, "unknown", notes, conflict=True)
+        notes.append("unknown vendor: several vendor names match")
+        return Resolution(None, "unknown", notes)
 
     fuzzy = _fuzzy(vendors, candidates)
     if fuzzy is not None:
         vid, ratio = fuzzy
-        notes.append(f"vendor matched by a close name only ({ratio:.2f}); the sender address is not the vendor's")
-        return Resolution(by_id[vid], "fuzzy", notes)
+        notes.append(f"unknown vendor: the name is close to {name_of(vid)} ({ratio:.2f}) but neither its VAT "
+                     "number nor its email address or domain matches")
+        return Resolution(None, "unknown", notes, candidate=by_id[vid], candidate_how="fuzzy")
     return Resolution(None, "unknown", notes)
+
+
+def _other_company_name(vendor: dict[str, Any], extracted: Any, vendors: list[dict[str, Any]]) -> bool:
+    """True when the document's vendor name (from extraction) is clearly another company than
+    ``vendor``: not equal, not close, neither containing the other, or equal to another vendor."""
+    name = getattr(extracted, "vendor_name", None)
+    nc = normalise_name(name)
+    nv = normalise_name(vendor.get("name"))
+    if len(nc) < 3 or not nv:
+        return False
+    for other in vendors:
+        if other is not vendor and normalise_name(other.get("name")) == nc:
+            return True
+    if nc == nv or nc in nv or nv in nc:
+        return False
+    return difflib.SequenceMatcher(None, nc, nv).ratio() < 0.75
 
 
 def resolve(client: str, email: Any, extracted: Any = None, erp: Any = None,

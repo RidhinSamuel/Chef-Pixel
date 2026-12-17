@@ -1,6 +1,6 @@
 # T07 Personal data redaction and the outbound gate
 
-Status: done (pending review)
+Status: reworked after the phase 2 review (pending review)
 Depends on: T02, T08 (only for the local-model name finder; can stub it first)
 
 ## Goal
@@ -70,3 +70,26 @@ names. These are needed for extraction and are not personal data.
   independent `fake_relay.LeakScanner` (107 planted values), and every independently listed value
   (headers, seed contacts/emails/phones/IBANs, signature names, patterns) is in `collect_known`. Each
   known value of each sample is caught in 12+ disguises; the seed values in 25-30 disguises each.
+
+### Rework after the phase 2 review (ARCHITECTURE 7b, M1, M2, m1, m2, m3)
+- 7b: `mask_for_cloud(text, known, mapping=None) -> (masked, mapping)` and `unmask(value, mapping)`
+  (strings, lists and dicts). Typed redaction (`redact`) runs first; then every alphabetic word not in
+  `agent/vocab.py` (about 700 French/English invoice words, months, units, currencies, function words;
+  common first names removed) becomes a stable `[Wn]`. Kept: numbers, amounts, dates, punctuation,
+  currency, `%`, and tokens with a digit whose letter runs are at most 3 letters or vocabulary words
+  (`F2026-77`, `PO-4500012345`, `FR36345678908`, `18mm`); IBAN shapes and tokens such as `jdupont75`
+  are masked. Fails closed (an error returns `""`). Tested on all 20 samples, with the known values
+  and with nothing known: the fake relay's `LeakScanner` finds nothing, every number of the redacted
+  text survives, labels and totals stay readable.
+- M1: also collected without the local model: forwarded/quoted header lines in bodies (`De :`,
+  `From:`, `À :`, `Cc:`, `Envoyé par`...), greeting names (`Dear Ngozi,`), the 1-3 lines before a
+  phone/email line, capitalised runs in attachment file names.
+- M2: the local name finder reads the whole text (overlapping 6,000-character chunks, 300 overlap, up
+  to 200,000 characters), each document once (no duplicated body), only name-bearing headers.
+- m1: particles (`Le`, `De`, `van`...) inside a name are kept in it. m2: `x at y dot z` emails.
+  A bare BIC without digits is still not redacted (not personal data in POLICY).
+- m3: "<first name> <Capitalised>" pairs are ignored on lines with amounts, when a third capitalised
+  word or a digit follows, or when the second word is an invoice word; names found only this way are
+  `Known.weak`: redacted as a whole, never word by word (also in the gate). Numbers after a business
+  label on the line, or in a cell under one on the line above, are neither phones nor accounts;
+  4-digit groups need four groups to count as an account.

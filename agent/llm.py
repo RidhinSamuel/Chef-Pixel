@@ -55,6 +55,8 @@ __all__ = [
     "PRICES",
     "GEMINI_DEFAULT_FAST",
     "GEMINI_DEFAULT_STRONG",
+    "gemini_schema",
+    "gemini_restore",
 ]
 
 log = logging.getLogger(__name__)
@@ -78,6 +80,7 @@ MAX_USER_CHARS = 60_000
 MAX_SYSTEM_CHARS = 20_000
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 ANTHROPIC_VERSION = "2023-06-01"
+GEMINI_PRO_THINKING_BUDGET = 512  # development only (Gemini Pro cannot disable thinking)
 TOOL_NAME = "record_result"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 # Development only. The "-latest" aliases follow Google's current Flash / Pro models; pin a version
@@ -277,7 +280,8 @@ class ModelClient:
     def cloud_json(self, tier: str, system: str, user_text: str, schema: dict[str, Any],
                    max_tokens: int = 1200, known_pii: Any = None) -> dict[str, Any] | None:
         """Structured output from the cloud tier, or ``None`` (disabled, over budget, refused by the
-        PII gate, failed, unparseable). Never raises."""
+        PII gate, failed, unparseable). ``known_pii`` is required (ARCHITECTURE 7b; an empty set when
+        nothing is known): with ``None`` nothing is sent. Never raises."""
         try:
             return self._cloud_json(tier, system, user_text, schema, max_tokens, known_pii)
         except _Refused as exc:
@@ -311,20 +315,25 @@ class ModelClient:
                        "content-type": "application/json"}
             http = self._relay_http
         else:
-            body = _gemini_body(system, user, schema, max_tokens)
+            body = _gemini_body(system, user, schema, max_tokens, model)
             url = GEMINI_URL.format(model=model)
             headers = {"x-goog-api-key": self.settings.gemini_api_key, "content-type": "application/json"}
             http = self._dev_http
         assert_text_only(body)
+        if known_pii is None:
+            # ARCHITECTURE 7b: the caller must say which personal values it knows (an empty set
+            # when there are none); without them the gate could only check patterns.
+            raise _Refused("known personal values not provided")
         payload = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
         try:
-            pii.assert_clean(payload, known_pii if known_pii is not None else set())
+            pii.assert_clean(payload, known_pii)
         except pii.PiiLeak as leak:
             log.warning("cloud call blocked by the personal-data gate (%s, %s)", leak.kind, leak.form)
             return None
         raw = payload.encode("utf-8")
         est_in = len(payload) / CHARS_PER_TOKEN
-        reserved = self.budget.reserve(model, est_in, max_tokens, tier)
+        out_cap = max_tokens + (gemini_thinking_budget(model) if self.provider == "gemini" else 0)
+        reserved = self.budget.reserve(model, est_in, out_cap, tier)
         if reserved is None:
             log.info("cloud call skipped: budget (%s)", tier)
             return None
@@ -342,11 +351,18 @@ class ModelClient:
                 else:
                     charged = 0.0
                 return None
+            # From here the call was answered and billed: anything unreadable (an HTML gateway
+            # page, truncated JSON, binary) is charged its worst case, like every other "sent,
+            # usage unknown" path.
+            charged = reserved
             data = _json_response(out.response)
             if self.provider == "anthropic":
                 result, tin, tout = _parse_anthropic(data)
             else:
                 result, tin, tout = _parse_gemini(data)
+                if result is not None:
+                    result = gemini_restore(result, schema)
+            charged = None
             if tin == 0 and tout == 0:
                 charged = reserved  # no usage reported: assume the worst
             return result
@@ -436,65 +452,183 @@ def _anthropic_body(model: str, system: str, user: str, schema: dict[str, Any], 
     }
 
 
-def _gemini_body(system: str, user: str, schema: dict[str, Any], max_tokens: int) -> dict[str, Any]:
+def gemini_thinking_budget(model: str) -> int:
+    """Thinking tokens allowed for a Gemini model: Pro models cannot turn thinking off (minimum
+    128), so they get a small fixed budget; other models get none."""
+    return GEMINI_PRO_THINKING_BUDGET if "pro" in (model or "").lower() else 0
+
+
+def _gemini_body(system: str, user: str, schema: dict[str, Any], max_tokens: int,
+                 model: str = "") -> dict[str, Any]:
+    thinking = gemini_thinking_budget(model)
     return {
         "systemInstruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": user}]}],
         "generationConfig": {
             "temperature": 0,
-            "maxOutputTokens": max_tokens,
+            # Thought tokens count against maxOutputTokens: the thinking budget is added on top so
+            # thinking can never use up the answer's tokens.
+            "maxOutputTokens": max_tokens + thinking,
+            "thinkingConfig": {"thinkingBudget": thinking},
             "responseMimeType": "application/json",
             "responseSchema": gemini_schema(schema),
         },
     }
 
 
-_GEMINI_KEEP = ("description", "format", "minItems", "maxItems", "minimum", "maximum", "nullable")
+_GEMINI_FORMATS = {"STRING": ("enum", "date-time"), "NUMBER": ("float", "double"),
+                   "INTEGER": ("int32", "int64")}
+_GEMINI_TYPES = ("STRING", "NUMBER", "INTEGER", "BOOLEAN", "ARRAY", "OBJECT")
 
 
-def gemini_schema(schema: Any, depth: int = 0) -> dict[str, Any]:
-    """A JSON schema converted to Gemini's OpenAPI subset (upper-case types, nullable instead of
-    ``["x", "null"]``, unsupported keywords dropped)."""
+def gemini_schema(schema: Any, depth: int = 0, root: Any = None) -> dict[str, Any]:
+    """A JSON schema converted to a schema Gemini accepts (its OpenAPI subset): upper-case types,
+    ``nullable`` instead of ``["x", "null"]``, local ``$ref`` resolved, ``const`` as a one-value enum,
+    unsupported keywords dropped. Gemini rejects an OBJECT without properties, an ``enum`` on a
+    non-string type, an empty ``enum`` and a ``format`` that does not belong to the type, so:
+
+    - an object without properties (a map) becomes a STRING holding JSON text, which
+      :func:`gemini_restore` turns back into an object in the answer;
+    - an enum on a number, integer or boolean is dropped (the allowed values go in the
+      description); an enum left empty is dropped;
+    - ``format`` is kept only when it matches the type."""
+    root = schema if root is None else root
     if not isinstance(schema, dict) or depth > 20:
         return {"type": "STRING"}
-    out: dict[str, Any] = {}
-    stype = schema.get("type")
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        target = _resolve_ref(root, ref)
+        if target is None or target is schema:
+            return {"type": "STRING"}
+        extra = {k: v for k, v in schema.items() if k != "$ref"}
+        return gemini_schema({**target, **extra}, depth + 1, root)
     for key in ("anyOf", "oneOf"):
         options = schema.get(key)
         if isinstance(options, list) and options:
             non_null = [o for o in options if not (isinstance(o, dict) and o.get("type") == "null")]
-            base = gemini_schema(non_null[0] if non_null else {"type": "string"}, depth + 1)
+            base = gemini_schema(non_null[0] if non_null else {"type": "string"}, depth + 1, root)
             if len(non_null) < len(options):
                 base["nullable"] = True
             return base
+    out: dict[str, Any] = {}
+    stype = schema.get("type")
     if isinstance(stype, list):
         types = [t for t in stype if t != "null"]
         if len(types) < len(stype):
             out["nullable"] = True
         stype = types[0] if types else "string"
+    enum = schema.get("enum")
+    if "const" in schema:
+        enum = [schema["const"]]
     if not isinstance(stype, str):
-        stype = "object" if "properties" in schema else "string"
-    out["type"] = stype.upper()
-    for key in _GEMINI_KEEP:
-        if key in schema and key != "format":
+        if "properties" in schema:
+            stype = "object"
+        elif "items" in schema:
+            stype = "array"
+        elif isinstance(enum, list) and enum and all(isinstance(e, bool) for e in enum if e is not None):
+            stype = "boolean"
+        elif isinstance(enum, list) and enum and all(
+                isinstance(e, (int, float)) and not isinstance(e, bool) for e in enum if e is not None):
+            stype = "number"
+        else:
+            stype = "string"
+    gtype = stype.upper()
+    if gtype == "NULL":
+        gtype, out["nullable"] = "STRING", True
+    if gtype not in _GEMINI_TYPES:
+        gtype = "STRING"
+    out["type"] = gtype
+    description = schema.get("description") if isinstance(schema.get("description"), str) else ""
+    for key in ("minItems", "maxItems"):
+        if gtype == "ARRAY" and isinstance(schema.get(key), int) and not isinstance(schema.get(key), bool):
             out[key] = schema[key]
-    if schema.get("format") in ("date-time", "enum", "int32", "int64", "float", "double"):
-        out["format"] = schema["format"]
-    if isinstance(schema.get("enum"), list):
-        out["enum"] = [str(e) for e in schema["enum"] if e is not None]
-        if None in schema["enum"]:
+    for key in ("minimum", "maximum"):
+        v = schema.get(key)
+        if gtype in ("NUMBER", "INTEGER") and isinstance(v, (int, float)) and not isinstance(v, bool):
+            out[key] = v
+    if schema.get("nullable") is True:
+        out["nullable"] = True
+    fmt = schema.get("format")
+    if isinstance(fmt, str) and fmt in _GEMINI_FORMATS.get(gtype, ()):
+        out["format"] = fmt
+    if isinstance(enum, list):
+        if None in enum:
             out["nullable"] = True
-    if out["type"] == "OBJECT":
-        props = schema.get("properties") or {}
+        values = [e for e in enum if e is not None]
+        if gtype == "STRING":
+            strings = list(dict.fromkeys(str(e) for e in values))
+            if strings:
+                out["enum"] = strings
+                out["format"] = "enum"
+            elif out.get("format") == "enum":
+                del out["format"]
+        elif values:
+            allowed = ", ".join(json.dumps(e) for e in values[:50])
+            description = (description + " " if description else "") + f"One of: {allowed}."
+    if gtype == "OBJECT":
+        props = schema.get("properties")
         if isinstance(props, dict) and props:
-            out["properties"] = {str(k): gemini_schema(v, depth + 1) for k, v in props.items()}
+            out["properties"] = {str(k): gemini_schema(v, depth + 1, root) for k, v in props.items()}
             out["propertyOrdering"] = list(out["properties"].keys())
             req = [r for r in (schema.get("required") or []) if r in out["properties"]]
             if req:
                 out["required"] = req
-    if out["type"] == "ARRAY":
-        out["items"] = gemini_schema(schema.get("items") or {"type": "string"}, depth + 1)
+        else:
+            # A map: Gemini cannot express it. JSON text instead, decoded by gemini_restore.
+            out["type"] = "STRING"
+            description = (description + " " if description else "") + "A JSON object written as text."
+    if gtype == "ARRAY":
+        out["items"] = gemini_schema(schema.get("items") or {"type": "string"}, depth + 1, root)
+    if description:
+        out["description"] = description[:1000]
     return out
+
+
+def _resolve_ref(root: Any, ref: str) -> dict[str, Any] | None:
+    """A local reference (``#/$defs/x``, ``#/definitions/x``) in ``root``, else ``None``."""
+    if not ref.startswith("#"):
+        return None
+    node: Any = root
+    for part in [p for p in ref[1:].split("/") if p][:10]:
+        part = part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    return node if isinstance(node, dict) else None
+
+
+def gemini_restore(value: Any, schema: Any, depth: int = 0, root: Any = None) -> Any:
+    """Undo :func:`gemini_schema`'s map-as-text conversion in a Gemini answer: a property whose
+    JSON schema is an object without properties comes back as JSON text and is decoded here (left
+    as it is when it does not decode to an object)."""
+    root = schema if root is None else root
+    if not isinstance(schema, dict) or depth > 20:
+        return value
+    if isinstance(schema.get("$ref"), str):
+        target = _resolve_ref(root, schema["$ref"])
+        return gemini_restore(value, target, depth + 1, root) if target is not None else value
+    for key in ("anyOf", "oneOf"):
+        options = schema.get(key)
+        if isinstance(options, list) and options:
+            non_null = [o for o in options if not (isinstance(o, dict) and o.get("type") == "null")]
+            return gemini_restore(value, non_null[0], depth + 1, root) if non_null else value
+    stype = schema.get("type")
+    if isinstance(stype, list):
+        stype = next((t for t in stype if t != "null"), None)
+    props = schema.get("properties")
+    if (stype == "object" or (stype is None and isinstance(props, dict))) and isinstance(value, dict):
+        if isinstance(props, dict) and props:
+            return {k: gemini_restore(v, props.get(k), depth + 1, root) for k, v in value.items()}
+        return value
+    if stype == "object" and not props and isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            return value
+        return decoded if isinstance(decoded, dict) else value
+    if stype == "array" and isinstance(value, list):
+        return [gemini_restore(v, schema.get("items"), depth + 1, root) for v in value]
+    return value
 
 
 def assert_text_only(body: dict[str, Any]) -> None:

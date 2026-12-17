@@ -1,6 +1,6 @@
 # T12 Vendor resolution
 
-Status: done (pending review)
+Status: reworked after the phase 2 review (pending review)
 Depends on: T02, T11
 
 ## Goal
@@ -54,3 +54,12 @@ Find the sender's vendor in **this company's** vendor list, deterministically, o
   `conflict=True`. Several vendors' VAT numbers: the sender's is kept if it is one of them, else unknown.
   VAT from a sender that is not the vendor's address or domain gets a note (for T13 to weigh).
 - All 20 samples resolve to the expected `vendor_id` (P003 unknown, P006 and P018 resolved by address).
+
+### Rework after the phase 2 review (m7, ARCHITECTURE 7d)
+- m7: tax ids are also matched without their country code and scheme (`US-EIN-04-1234567` as
+  `EIN: 04-1234567`, `Tax ID #04 1234567`); such a short form needs a tax label before it on the line
+  (FR/GB ids without the country code keep working without one).
+- 7d: a name match (exact or fuzzy) alone gives `vendor None`, `how "unknown"`, with
+  `Resolution.candidate` / `candidate_how` and a note "unknown vendor: the name matches vendor N...".
+  A VAT match from a free-mail address, or with an extracted `vendor_name` that is clearly another
+  company, sets `conflict=True` with a note. All 20 samples still resolve as expected.

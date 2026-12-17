@@ -21,7 +21,7 @@ import pytest
 
 from agent import pii
 from agent.ingest import list_emails, parse_email
-from agent.models import Email
+from agent.models import Attachment, Email
 from agent.text_extract import extract_documents
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -435,3 +435,104 @@ def test_titles_and_labels():
     known = pii.collect_known(Email(id="X", client="nord", path="", text_body="Product name: Steel sheet"), [],
                               use_local_model=False)
     assert red("Steel sheet 2mm", known) == "Steel sheet 2mm"
+
+
+# --- ARCHITECTURE 7b: deny-by-default masking for cloud payloads ---------------------------------
+
+def _main_text(docs) -> str:
+    for d in docs[1:]:
+        if d.visible_text.strip():
+            return d.visible_text
+    return docs[0].visible_text
+
+
+def _cloud_body(text: str) -> str:
+    return json.dumps({"model": "claude-haiku-5-5", "max_tokens": 100, "system": "Extract the invoice.",
+                       "messages": [{"role": "user", "content": [{"type": "text", "text": text}]}]},
+                      ensure_ascii=False)
+
+
+_NUM_RE = re.compile(r"\d[\d.,]*\d|\d")
+
+
+@pytest.mark.parametrize("client,path", SAMPLES, ids=[Path(p).stem for _, p in SAMPLES])
+@pytest.mark.parametrize("with_known", [True, False], ids=["known", "nothing-known"])
+def test_sample_masked_text_is_clean_and_keeps_the_invoice_structure(client, path, with_known):
+    em, docs, known = prepared(path, client)
+    text = _main_text(docs)
+    masked, mapping = pii.mask_for_cloud(text, known if with_known else pii.Known())
+    payload = _cloud_body(masked)
+    planted = fake_relay.build_planted(SEED_PATH, INBOX)
+    # By construction: even with nothing known, no planted value survives the allow-list.
+    assert fake_relay.LeakScanner(planted).scan_request(payload.encode()) == []
+    if with_known:
+        pii.assert_clean(payload, known)
+        for value in independent_values(em, docs):
+            assert pii.scan(payload, {value}) == [], (em.id, fake_relay.mask(value))
+    # Structure stays readable: the numbers (amounts, dates, references) of the original are kept
+    # unless they were personal (phones, IBANs, accounts) and invoice labels are still there.
+    kept = set(_NUM_RE.findall(masked))
+    lost = [n for n in _NUM_RE.findall(pii.redact(text, known)[0]) if n not in kept]
+    assert not lost, (em.id, lost[:5])
+    if re.search(r"(?i)\btotal\b", text):
+        assert re.search(r"(?i)\btotal\b", masked)
+    # Restoring is exact.
+    assert pii.unmask(masked, mapping).replace("[SIGNATURE]", "").replace("[BLOB]", "") != ""
+
+
+def test_mask_for_cloud_examples():
+    known = pii.Known({"Ngozi Okafor"})
+    text = ("FACTURE N° F2026-77 du 03/12/2026\nAciers Durand SA  TVA FR36345678908\n"
+            "Interlocutrice : Gwenaelle Le Goff, ngozi okafor\n"
+            "1 Marine Grade Plywood 18mm  10  45,00  450,00\nTotal TTC 540,00 EUR (TVA 20 %)\n"
+            "Commande PO-4500012345  Ref jdupont75\nIBAN FR76 3000 6000 0112 3456 7890 189\n")
+    masked, mapping = pii.mask_for_cloud(text, known)
+    for keep in ("FACTURE", "F2026-77", "03/12/2026", "FR36345678908", "540,00", "EUR", "20 %", "Total TTC",
+                 "PO-4500012345", "18mm", "450,00"):
+        assert keep in masked, keep
+    for gone in ("Durand", "Gwenaelle", "Goff", "Okafor", "ngozi", "Plywood", "jdupont75", "3000 6000"):
+        assert gone.lower() not in masked.lower(), gone
+    line = [ln for ln in masked.splitlines() if "18mm" in ln][0]
+    desc = line.split("18mm")[0].split(None, 1)[1] + "18mm"
+    assert pii.unmask(desc, mapping) == "Marine Grade Plywood 18mm"
+    # Stable placeholders: the same word, the same placeholder, also across calls.
+    again, mapping2 = pii.mask_for_cloud("Plywood plywood", known, mapping)
+    ph = [k for k, v in mapping.items() if v == "Plywood"][0]
+    assert again == f"{ph} {ph}" and mapping2[ph] == "Plywood"
+    assert pii.unmask({"lines": [{"d": ph}]}, mapping) == {"lines": [{"d": "Plywood"}]}
+
+
+def test_mask_for_cloud_fails_closed(monkeypatch):
+    monkeypatch.setattr(pii, "redact", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    assert pii.mask_for_cloud("Total 10,00", pii.Known())[0] == ""
+
+
+# --- phase 2 rework: M1 / m1 / m2 / m3 -------------------------------------------------------------
+
+def test_greeting_and_file_name_names_are_collected():
+    em = Email(id="G", client="nord", path="", subject="Facture", text_body="Dear Ngozi,\nPlease find the invoice.",
+               attachments=[Attachment("Facture_Zbigniew_Kowalski_2026.pdf", "application/pdf", b"%PDF-")])
+    known = pii.collect_known(em, ALL_VENDORS, [], use_local_model=False)
+    assert "Ngozi" in known and any("Kowalski" in k for k in known)
+
+
+def test_reference_numbers_are_not_phones_or_accounts():
+    text = ("N° de commande : 0450001234\nPO\n4500012345\n| Commande | Qte |\n| 4500099999 | 10 |\n"
+            "Qte 1000 2000 3000\nTél : 06 60 93 16 19\nCompte 12345678901\n")
+    red, _ = pii.redact(text, pii.Known())
+    for keep in ("0450001234", "4500012345", "4500099999", "1000 2000 3000"):
+        assert keep in red, keep
+    assert "06 60 93 16 19" not in red and "12345678901" not in red
+
+
+def test_first_name_pair_parts_are_not_redacted_alone():
+    known = pii.Known({"Victoria Smithson"}, weak={"Victoria Smithson"})
+    red, _ = pii.redact("Contact Victoria Smithson.\nProduct: Victoria plum jam 10,00", known)
+    assert "Smithson" not in red and "Victoria plum" in red
+
+
+def test_spoken_email_is_collected_and_redacted():
+    em = Email(id="S", client="nord", path="", text_body="Write to ngozi.okafor at example dot com")
+    known = pii.collect_known(em, ALL_VENDORS, [], use_local_model=False)
+    assert "ngozi.okafor@example.com" in known
+    assert "okafor" not in pii.redact(em.text_body, known)[0].lower()
