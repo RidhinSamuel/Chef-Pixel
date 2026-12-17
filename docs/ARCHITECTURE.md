@@ -41,12 +41,33 @@ unseen attacks, so nothing may be written only for the 20 samples.
    zero; `review` creates nothing.
 8. **The local model (`local`, Qwen 2.5 3B, free, may see personal data)** is used for tasks that
    need unredacted text: person-name detection and the injection classifier. It is text only.
-9. **Gemini is not used.** The scoring container can only reach the ERP and the model relay.
+9. **Switchable model provider.** `agent/llm.py` hides the provider behind one interface. When
+   `ANTHROPIC_API_KEY` is set (always the case during scoring) it uses the relay's Claude models.
+   Otherwise, when `GEMINI_API_KEY` is set, it uses Google Gemini, for development only. The
+   scoring container can only reach the ERP and the relay, so Gemini can never be the scored path.
+10. **Plain Python CLI, no server, no queue.** The graders run the container once with no
+    arguments; it must process the inbox, write the file and exit. A FastAPI server or a message
+    queue (Redis, Celery) would need extra services and memory and match nothing in how we are run.
+    Parallelism comes from a thread pool inside the process.
+
+## 3b. Tech stack
+
+| Part | Choice |
+|---|---|
+| Language | Python 3.12 |
+| Entry point | `python -m agent` (runs once, exits) |
+| Parallelism | `concurrent.futures.ThreadPoolExecutor`, 4 workers |
+| HTTP (ERP and models) | `httpx`, no model SDKs (smaller image, one code path) |
+| PDF text | `pdfplumber` (text layer, hidden text, tables), `pypdf` (metadata) |
+| OCR | `tesseract` with French and English, through `pytesseract`, scans only |
+| HTML | `beautifulsoup4` |
+| Tests | `pytest`; `eval/score.py` against `expected.jsonl` |
+| Container | `python:3.12-slim`, multi-stage build, only tesseract and its two languages added, non-root |
 
 ## 4. Pipeline
 
 ```
-                    Phase A: per email, in parallel (4 workers)
+                    Phase A: per email, in parallel (4 workers; all slow work happens here)
 .eml --> ingest --> text_extract --> facts (regex) --> security (rules + hidden text + local LLM)
                                   \-> pii.redact --> llm_extract (Haiku -> Sonnet) only if needed
                                   --> ExtractedDoc + SecuritySignals
@@ -56,8 +77,10 @@ ExtractedDoc --> vendor resolve --> erp checks (IBAN, duplicate, PO) --> policy.
              --> actions.create_draft (only if draft) --> output.write_line
 ```
 
-Phase B is sequential because "duplicate earlier in the same run" depends on order, and because a
-draft created for one email must be visible to the next.
+Phase B is sequential because "duplicate earlier in the same run" depends on order: if two
+emails carry the same invoice, running them in parallel could create two drafts. Phase B is only a
+few ERP calls per email (well under a second), so it does not slow the run; all the slow work
+(OCR, model calls) is in the parallel Phase A.
 
 ## 5. Modules and owners (tickets)
 

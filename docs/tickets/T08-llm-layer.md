@@ -4,16 +4,29 @@ Status: todo
 Depends on: T02, T07 (gate; stub `assert_clean` until T07 lands)
 
 ## Goal
-The only module that talks to models. It enforces the PII gate, the budget and the relay's limits.
+The only module that talks to models. It enforces the PII gate, the budget and the relay's limits,
+and hides which provider is used.
+
+## Providers (chosen once at start-up)
+- `anthropic` when `ANTHROPIC_API_KEY` is set: `POST {ANTHROPIC_BASE_URL}/v1/messages`, models
+  `claude-haiku-5-5` (fast tier) and `claude-sonnet-5-5` (strong tier). This is the scored path.
+- `gemini` otherwise, when `GEMINI_API_KEY` is set (development only): `POST
+  https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`, key in the
+  `x-goog-api-key` header, JSON output via `responseMimeType: application/json` and
+  `responseSchema`. Models from `GEMINI_FAST_MODEL` and `GEMINI_STRONG_MODEL`.
+- No key at all: cloud tiers are disabled; the pipeline still runs on regex and rules.
+- `local` (OpenAI-compatible, `{OPENAI_BASE_URL}/chat/completions`, model `local`) only when
+  `OPENAI_BASE_URL` is set.
+Callers ask for a tier (`fast` or `strong`), never a provider or model name.
 
 ## Files
 `agent/llm.py`, `tests/test_llm.py`.
 
 ## Interface
-- `cloud_json(model, system, user_text, schema: dict, max_tokens=1200, known_pii=set()) -> dict | None`:
-  Anthropic Messages API via the official SDK (reads `ANTHROPIC_BASE_URL`/`ANTHROPIC_API_KEY`),
-  structured output through a single forced tool (`tool_choice`), `temperature=0`. Text only:
-  this function refuses any image or document content block.
+- `cloud_json(tier, system, user_text, schema: dict, max_tokens=1200, known_pii=set()) -> dict | None`:
+  `tier` is `"fast"` or `"strong"`. With Anthropic, structured output through a single forced tool
+  (`tool_choice`); with Gemini, `responseSchema`. `temperature=0`. Text only: this function
+  refuses any image or document content.
 - `local_json(system, user_text, schema, max_tokens=800) -> dict | None`: OpenAI-compatible endpoint,
   model `local`, `response_format` JSON, `temperature=0`. May receive unredacted text.
 - `budget`: thread-safe tracker of spent units (Haiku 1 in / 5 out, Sonnet 3 / 15 per 1,000 tokens,

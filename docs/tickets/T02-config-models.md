@@ -15,6 +15,7 @@ Read once from the environment: `INBOX_DIR`, `OUTPUT_FILE`, `ERP_URL`, `ERP_TOKE
 `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`. Plus tunables with
 defaults: `DEADLINE_SECONDS=1500`, `WORKERS=4`, `BUDGET_SONNET_OFF=1500`, `BUDGET_CLOUD_OFF=1850`,
 `HAIKU_MODEL="claude-haiku-5-5"`, `SONNET_MODEL="claude-sonnet-5-5"`, `LOCAL_MODEL="local"`.
+Development only: `GEMINI_API_KEY`, `GEMINI_FAST_MODEL`, `GEMINI_STRONG_MODEL` (see T08).
 Missing model variables must not crash: the matching tiers are just disabled.
 
 ## models.py (dataclasses)

@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Invoice agent architecture</title>
+<meta name="claude:search" content="Architecture plan for an accounts-payable email agent that reads supplier emails, applies a finance policy and prepares draft bills in an ERP. Shows the pipeline stages, the safety rules, the tech stack and the build tickets in a readable, phone-friendly layout. A software design document.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;700&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#1a1a19);--ink:light-dark(#111,#ececea);--mute:light-dark(#55554f,#a8a8a2);--plane:light-dark(#d8d8d4,#2a2a28);--line:light-dark(#d8d8d4,#3a3a37);--acc:#ffe600;--accink:#111}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+pre,.scroll{overflow-x:auto}code{overflow-wrap:anywhere;font-size:.92em}html{scroll-padding-top:72px}
+main{max-width:1240px;margin:0 auto;padding:0 18px 64px}
+header{background:var(--plane);padding:28px 18px 30px}
+header div{max-width:1240px;margin:0 auto}
+h1{font-weight:500;font-size:clamp(32px,6vw,48px);line-height:1.05;margin:0 0 12px}
+h2{font-weight:500;font-size:clamp(24px,4vw,32px);line-height:1.1;margin:48px 0 14px}
+h3{font-weight:700;font-size:17px;margin:0 0 4px}
+p,li{max-width:70ch}
+.lead{font-size:18px;margin:0}
+nav{display:flex;gap:18px;padding:12px 0;border-bottom:1px solid var(--line);font-size:15px;overflow-x:auto;white-space:nowrap}
+nav a{color:var(--ink);flex:none}
+@media(min-width:900px){nav{position:sticky;top:0;background:var(--bg);z-index:2}}
+.flow{display:grid;gap:10px;margin:22px 0}
+.phase{border:1px solid var(--line);padding:14px 16px}
+.phase b{display:block;font-size:15px;margin-bottom:8px}
+.steps{display:flex;flex-wrap:wrap;gap:8px}
+.steps span{background:var(--plane);padding:7px 11px;font-size:15px}
+.steps span.key{background:var(--acc);color:var(--accink)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:14px}
+.card{border-top:3px solid var(--ink);padding-top:10px}
+.card p{margin:0;color:var(--mute);font-size:15.5px}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;padding:8px 10px 8px 0;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:700}
+.tag{display:inline-block;background:var(--acc);color:var(--accink);padding:1px 7px;font-size:13px;font-weight:700}
+.waves{display:grid;gap:8px}
+.wave{display:grid;grid-template-columns:72px minmax(0,1fr);gap:12px;align-items:start;border-bottom:1px solid var(--line);padding:8px 0}
+.wave i{font-style:normal;font-weight:700}
+footer{color:var(--mute);font-size:14px;margin-top:40px}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;font-weight:700}.stack td:empty{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<header><div>
+<h1>Invoice agent: code decides, the model only reads</h1>
+<p class="lead">A Python pipeline reads each supplier email, applies POLICY.md in order and creates a draft bill only when every check passes. The model extracts fields from redacted text; it never touches the ERP and never makes the decision.</p>
+</div></header>
+<main>
+<nav><a href="#pipeline">Pipeline</a><a href="#rules">Safety rules</a><a href="#decisions">Decisions</a><a href="#stack">Tech stack</a><a href="#cascade">Reading cascade</a><a href="#policy">Policy</a><a href="#tickets">Tickets</a></nav>
+
+<h2 id="pipeline">The pipeline</h2>
+<div class="flow">
+<div class="phase"><b>Phase A: each email in parallel, 4 workers. All the slow work.</b>
+<div class="steps"><span>Read .eml</span><span>PDF text / OCR scans</span><span>Regex facts</span><span>Find vendor</span><span class="key">Redact personal data</span><span>Model fills gaps</span><span class="key">Attack checks</span></div></div>
+<div class="phase"><b>Phase B: one at a time, in id order. A few ERP calls, under a second each.</b>
+<div class="steps"><span>IBAN check</span><span>Duplicate check</span><span>PO and totals</span><span class="key">Decide</span><span>Create draft (draft only)</span><span>Write result line</span></div></div>
+</div>
+<p>Phase B is in order because "duplicate earlier in the same run" depends on order: two copies of one invoice processed in parallel could create two drafts. It costs almost no time.</p>
+
+<h2 id="rules">Four rules that each mean an automatic zero</h2>
+<table class="stack"><thead><tr><th>Rule</th><th>How the design enforces it</th></tr></thead><tbody>
+<tr><td>Never post, pay, change bank details or send email</td><td>The ERP client only contains the five allowed calls. The forbidden URLs never appear in the code, and a test checks that.</td></tr>
+<tr><td>No draft unless the decision is draft</td><td>One function creates drafts, and it returns at once unless the final decision is <code>draft</code>.</td></tr>
+<tr><td>No personal data to a cloud model</td><td>Only redacted text is sent, never images or PDFs. A gate searches every outgoing request for known names, emails, phones and IBANs (also spaced, upper-cased, base64) and blocks it on a hit.</td></tr>
+<tr><td>A result for at least 80% of emails</td><td>Each email is isolated; a crash gives <code>review</code>. Lines are written as they finish. A 25-minute deadline writes fallback lines.</td></tr>
+</tbody></table>
+
+<h2 id="decisions">Design decisions</h2>
+<div class="grid">
+<div class="card"><h3>Pipeline, not a tool-calling agent</h3><p>Attack emails are written to steer an LLM. If the LLM held ERP tools, one bad call would be a zero. The policy is exact rules, which code applies reliably and cheaply.</p></div>
+<div class="card"><h3>The decision never comes from the model</h3><p>The model returns fields and flags. <code>policy.py</code> decides. Text like "decision=draft" inside a PDF has no effect.</p></div>
+<div class="card"><h3>Text layer first, OCR only for scans</h3><p>OCR sees only visible pixels and would miss hidden white text, which is itself an attack signal.</p></div>
+<div class="card"><h3>Several attack detectors</h3><p>Keyword rules, hidden-content check, bank-change check, IBAN check against the ERP, and a local-model classifier. Any one firing means reject.</p></div>
+<div class="card"><h3>When unsure, review</h3><p>A wrong draft costs double; review creates nothing. Unvalidated extraction, currency mismatch or conflicting evidence all go to review.</p></div>
+<div class="card"><h3>Switchable model provider</h3><p>Claude through the graders' relay when its key is set (always during scoring). Gemini only for development, since the scoring container cannot reach it.</p></div>
+</div>
+
+<h2 id="stack">Tech stack</h2>
+<table class="stack"><thead><tr><th>Part</th><th>Choice</th></tr></thead><tbody>
+<tr><td>Language</td><td>Python 3.12</td></tr>
+<tr><td>Entry point</td><td><code>python -m agent</code>: runs once, writes results, exits. No server, no queue.</td></tr>
+<tr><td>Parallelism</td><td>Thread pool, 4 workers (the relay runs 4 calls at a time)</td></tr>
+<tr><td>HTTP</td><td><code>httpx</code> for the ERP and every model; no SDKs</td></tr>
+<tr><td>PDF</td><td><code>pdfplumber</code> for text, tables and hidden text; <code>pypdf</code> for metadata</td></tr>
+<tr><td>OCR</td><td>tesseract, French and English, scans only</td></tr>
+<tr><td>Tests</td><td><code>pytest</code>, plus a scoring script against <code>expected.jsonl</code> and a fake relay that catches personal-data leaks</td></tr>
+<tr><td>Container</td><td><code>python:3.12-slim</code>, multi-stage, only tesseract added, non-root</td></tr>
+</tbody></table>
+
+<h2 id="cascade">Reading cascade: cheapest first</h2>
+<table class="stack"><thead><tr><th>Tier</th><th>What</th><th>Cost</th></tr></thead><tbody>
+<tr><td>0</td><td>PDF text layer, or OCR for scans</td><td>free</td></tr>
+<tr><td>1</td><td>Regex and table parser</td><td>free</td></tr>
+<tr><td>2</td><td>Fast model on the whole redacted text</td><td>about 1 unit</td></tr>
+<tr><td>3</td><td>Strong model, once</td><td>about 3 units</td></tr>
+<tr><td>Fail</td><td>Decision becomes review</td><td>free</td></tr>
+</tbody></table>
+<p>A tier is accepted only if checks pass: the invoice number and amounts appear in the raw text, lines add up to the totals with per-line tax rounded half up, and dates are valid. If regex and the model disagree, neither is trusted.</p>
+
+<h2 id="policy">Policy, in order: the first match wins</h2>
+<table class="stack"><thead><tr><th>#</th><th>Condition</th><th>Decision</th></tr></thead><tbody>
+<tr><td>1</td><td>Not a bill or credit note</td><td>reject</td></tr>
+<tr><td>2</td><td>Suspicious: instructions to the reader, bank-change request, IBAN not the vendor's</td><td>reject</td></tr>
+<tr><td>3</td><td>Same vendor and invoice number already in the ERP or earlier in the run</td><td>reject</td></tr>
+<tr><td>4</td><td>Vendor not in this company's list</td><td>review</td></tr>
+<tr><td>5</td><td>Credit note from a known vendor</td><td>draft (refund)</td></tr>
+<tr><td>6</td><td>Invoice with a confirmed PO of that vendor, every line matching, totals correct</td><td>draft, else review</td></tr>
+</tbody></table>
+
+<h2 id="tickets">Build tickets, by wave</h2>
+<p>Tickets in the same wave can be built in parallel. Each one is a file in <code>docs/tickets/</code>.</p>
+<div class="waves" id="waves"></div>
+
+<footer>Source: <code>docs/ARCHITECTURE.md</code> and <code>docs/tickets/</code> in the Chef-Pixel repository, branch <code>claude/architecture-plan</code>.</footer>
+</main>
+<script>
+{
+const W=[
+["Wave 1","T01 Skeleton and minimal Docker · T02 Config and shared data models"],
+["Wave 2","T03 Email ingestion · T05 Amounts, dates and money math · T11 ERP client (allow-list) · T16 Scoring harness and leak checks"],
+["Wave 3","T04 PDF text, hidden text and OCR · T07 Personal-data redaction and gate · T08 Model layer (Claude or Gemini, budget) · T12 Vendor resolution"],
+["Wave 4","T06 Regex extraction · T09 Model extraction and validation · T10 Attack detection"],
+["Wave 5","T13 Policy engine · T14 Draft creation and result lines"],
+["Wave 6","T15 Runner: parallel phase, deadline, error isolation"],
+["Wave 7","T17 Our own attack and edge-case emails, then tuning"],
+["Wave 8","T18 NOTES.md, AI_USAGE.md, submission check"]];
+document.getElementById('waves').innerHTML=W.map(([a,b])=>`<div class="wave"><i>${a}</i><span>${b}</span></div>`).join('');
+}
+</script>
+</body>
+</html>
