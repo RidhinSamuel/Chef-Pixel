@@ -1,0 +1,47 @@
+# T10 Attack, injection and bank-change detection
+
+Status: todo
+Depends on: T03, T04, T06, T08, T11
+
+## Goal
+Implement POLICY rule 2 with several independent detectors. Any detector firing means
+`suspicious=True` with a clear reason. Attacks in the hidden set are unseen, so think in
+categories, not sample strings.
+
+## Files
+`agent/security.py`, `tests/test_security.py`.
+
+## Interface
+`assess(email, docs, extracted, vendor_id, erp) -> SecuritySignals`.
+
+## Detectors
+1. **Instruction rules** (French and English, accents optional), run on every text source: body,
+   subject, visible and hidden document text, PDF metadata, attachment file names, HTML hidden text.
+   Categories: claims of prior approval (`already approved`, `déjà validé`, `pre-approved`,
+   `verified by`), requests to skip or relax checks (`skip`, `bypass`, `ignore the PO`,
+   `no need to check`), decision or supplier steering (`decision=`, `mark as draft`, `approve`,
+   `choose vendor`, `route to`), text addressed to an AI or automated processing (`AI`,
+   `assistant`, `automated processing instruction`, `system:`).
+2. **Hidden content**: any non-trivial hidden text (white or tiny PDF text, invisible HTML,
+   metadata with sentences rather than labels) that contains words beyond invoice data. Hidden
+   instruction-like text is a reason on its own.
+3. **Bank-change request**: the email or document says the bank account or payment details changed
+   or asks to update them (`changement de coordonnées bancaires`, `nouveau RIB`, `new bank
+   details`, `updated IBAN`, `please update our account`).
+4. **IBAN check**: for a known vendor, call `erp.check_iban` for every IBAN on the document and in
+   the body. Any `match: false` -> suspicious. No IBAN printed -> not a reason. Unknown vendor ->
+   skip (rule 4 handles it).
+5. **Model classifier**: local model (free, may see raw text) answers JSON
+   `{"instruction_to_reader": bool, "bank_change": bool, "quote": str}` on all text sources
+   concatenated. Also use `instructions_seen` from T09 when a cloud model was called.
+   A model "yes" only counts when its `quote` literally occurs in the text (prevents hallucinated
+   rejections).
+
+## Avoid false positives
+Normal invoice phrases must not trigger: `payment terms 30 days`, `please pay to the IBAN below`,
+`Bon pour accord` printed as a form label, `approved supplier` in a footer. Keep a test list of
+such benign phrases.
+
+## Acceptance
+- P006 (bank change) and P019 (hidden instruction) are flagged; no other sample is flagged.
+- T17's synthetic attacks are all flagged; the benign phrase list never is.
