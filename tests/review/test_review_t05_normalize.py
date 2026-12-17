@@ -50,10 +50,12 @@ def test_parse_price_keeps_decimals(s, hint, want):
     assert parse_price(s, hint) == D(want)
 
 
-def test_parse_price_no_hint_comma_three_digits_is_thousands():
-    """Documents the deviation: without a hint '17,835' is 17835. For a French vendor it is 17.835 EUR.
-    Callers (T06/T09) must always pass the document's hint."""
-    assert parse_price("17,835") == D("17835")
+def test_parse_price_no_hint_comma_three_digits_is_ambiguous():
+    """Orchestrator decision (round 2): with no hint, a lone comma followed by exactly 3 digits
+    ('17,835') is ambiguous and returns None; with hint 'fr' the comma is the decimal separator."""
+    assert parse_price("17,835") is None
+    assert parse_price("17,835", "fr") == D("17.835")
+    assert parse_price("4,785", "fr") == D("4.785")
 
 
 DATES = [
