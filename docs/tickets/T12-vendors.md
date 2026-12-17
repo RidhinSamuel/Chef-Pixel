@@ -1,6 +1,6 @@
 # T12 Vendor resolution
 
-Status: todo
+Status: done (pending review)
 Depends on: T02, T11
 
 ## Goal
@@ -33,3 +33,24 @@ Find the sender's vendor in **this company's** vendor list, deterministically, o
 ## Acceptance
 - All 20 samples resolve to the `vendor_id` in `expected.jsonl` (including P006 and P018, which are
   `other`), and P003 resolves to unknown.
+
+## Notes
+- Interface: `resolve(client, email, extracted, erp, documents=None) -> (vendor | None, how)`, `how` in
+  `vat`, `email`, `domain`, `name`, `fuzzy`, `unknown`. `resolve_ex(...) -> Resolution(vendor, how, notes,
+  conflict, lookalike)` for T13; `resolve` appends the notes to `extracted.notes`. `erp` is an ERP client
+  (`.vendors(client)` is called for that company only), a vendor list, or `None` (shared client). ERP
+  errors propagate so the caller can answer `review` instead of "unknown vendor".
+- `documents` (from T04) was added as an optional argument: until T06 fills `vendor_vat` / `vendor_name`,
+  the VAT is searched in the visible text of the documents and body (whole token, separators ignored,
+  also without the country code). Hidden text is never used to pick a vendor.
+- Sender: exact address, else the domain (or a sub-domain) when it belongs to exactly one vendor and is
+  not a free-mail domain. `Forwarded-From` (T03) is used as a second sender address.
+- Lookalike domains (contains the vendor's label with other parts, edit ratio >= 0.8, same label with
+  another TLD, homoglyphs, punycode) never match and veto name/fuzzy matches (`lookalike=True`, note).
+- Name: normalised equality (accents, case, punctuation, `S.A.`, legal forms, `&` = `et`) with the
+  extracted vendor name, the display name, the first 6 lines of each document (body: after a `---`
+  separator), the PDF author. Fuzzy: ratio >= 0.92 and 0.05 ahead of the next vendor.
+- Conflicts: VAT beats sender beats name; a note `vendor evidence conflict: ...` is added and
+  `conflict=True`. Several vendors' VAT numbers: the sender's is kept if it is one of them, else unknown.
+  VAT from a sender that is not the vendor's address or domain gets a note (for T13 to weigh).
+- All 20 samples resolve to the expected `vendor_id` (P003 unknown, P006 and P018 resolved by address).

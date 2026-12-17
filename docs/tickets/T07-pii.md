@@ -1,6 +1,6 @@
 # T07 Personal data redaction and the outbound gate
 
-Status: todo
+Status: done (pending review)
 Depends on: T02, T08 (only for the local-model name finder; can stub it first)
 
 ## Goal
@@ -40,3 +40,33 @@ names. These are needed for extraction and are not personal data.
   `assert_clean(redact(...))` passes; then inject the values split with spaces, in base64, in
   upper case, with dots, and assert the gate catches the unredacted versions.
 - No cloud call path exists that skips `assert_clean` (checked by T16's fake relay).
+
+## Notes
+- Interface: `collect_known(email, erp_vendors, documents=None, use_local_model=True) -> Known` (a
+  `set[str]` subclass that also carries the words of company names), `redact(text, known, mapping=None)
+  -> (text, mapping)` (pass the mapping back for stable placeholders across the texts of one email),
+  `assert_clean(payload, known)`, `scan(payload, known) -> [(kind, form)]`, `find_person_names(text,
+  exclude_words=())`, `unredact(text, mapping)` (local use only, e.g. a model answer `[IBAN_1]`).
+- Recommendation for T15: pass the vendors of all three companies to `collect_known` (redaction only;
+  a vendor of another company can still write), and the extracted documents.
+- Redaction works on a folded view (case, accents, homoglyphs, zero-width removed) and a compact view
+  (punctuation/spaces/line breaks removed) mapped back to the original offsets, so `GARNIER, Oliver`,
+  `O. Garnier`, `Gar-\nnier`, `G a r n i e r`, Cyrillic `Gаrnier` and full-width forms are found. Name parts
+  (3+ letters, not a company-name word, not an invoice word) are redacted as whole words: a contact named
+  `Claire Blanc` also redacts the word `blanc` in a product description (safe side, small extraction cost).
+- Patterns: emails (also `x (at) y (dot) z`), URLs with user info, IBANs (country length table, groups,
+  one line break allowed, `IBAN`/`RIB`/`compte` labels), BIC after a label (or a bare BIC with a digit
+  in the branch part), labelled account numbers, phones (international, national `0x`, US, labelled),
+  standalone digit runs of 9+ and 4-4-4 groups (kept when a business label such as `Order`, `SIRET`,
+  `Facture`, `PO` precedes them on the line), base64/hex blobs of 20+ characters, signature blocks after
+  closings (until a blank line, a separator or an invoice word; max 8 lines).
+- The gate searches the exact request body in the relay's forms (eval/fake_relay.py): raw, URL-decoded,
+  HTML-unescaped, JSON-unescaped, JSON strings and values-only views; folded, despaced, compact,
+  digits-only; name parts as whole words, reversed names, phone national forms, IBAN digit tails, BBAN
+  digits and 8-character partial windows, personal email local parts; base64/hex (unaligned, URL-safe,
+  UTF-16, two levels). It also refuses any email address, IBAN or `+` phone number in clear, known or
+  not. Any internal error is treated as a leak. Messages never contain the value.
+- Tests: for every sample, the redacted texts (visible, hidden, metadata, subject) pass our gate AND the
+  independent `fake_relay.LeakScanner` (107 planted values), and every independently listed value
+  (headers, seed contacts/emails/phones/IBANs, signature names, patterns) is in `collect_known`. Each
+  known value of each sample is caught in 12+ disguises; the seed values in 25-30 disguises each.

@@ -1,6 +1,6 @@
 # T08 Model client layer: relay, budget, concurrency, retries
 
-Status: todo
+Status: done (pending review)
 Depends on: T02, T07 (gate; stub `assert_clean` until T07 lands)
 
 ## Goal
@@ -47,3 +47,32 @@ Callers ask for a tier (`fast` or `strong`), never a provider or model name.
 ## Acceptance
 - Unit tests with a fake HTTP server: budget accounting, the leak gate blocks, retries obey the
   header, image blocks are refused.
+
+## Notes
+- Interface as specified, plus `cloud_available(tier)`, `local_available()`, `get_client()` /
+  `set_client()`, `ModelClient(settings, transport=..., sleep=..., budget_tracker=..., semaphore=...)` for
+  tests, `Budget.reserve/settle/record/snapshot`, `gemini_schema()`, `assert_text_only()`.
+- Anthropic: `POST {ANTHROPIC_BASE_URL}/v1/messages`, headers `x-api-key` and
+  `anthropic-version: 2023-06-01`, one tool `record_result` forced with `tool_choice`, temperature 0, no
+  stream. `stop_reason: max_tokens` is treated as a failure (the tool input may be cut).
+- Gemini (development only): key in `x-goog-api-key`, JSON schema converted to Gemini's subset (upper-case
+  types, `nullable`, `propertyOrdering`, unsupported keywords dropped). Defaults `gemini-flash-latest` /
+  `gemini-pro-latest` (Google's aliases for the current Flash/Pro models), overridable with
+  `GEMINI_FAST_MODEL` / `GEMINI_STRONG_MODEL`. Not verified against the live API (no key here). Thinking
+  models may spend output tokens on thoughts; raise `max_tokens` for Gemini Pro if answers come back cut.
+  Gemini calls are priced like the matching Claude tier so the budget logic behaves the same.
+- Local: `{OPENAI_BASE_URL}/chat/completions`, model from `LOCAL_MODEL` (default `local`),
+  `response_format` `json_schema`, falling back once to `json_object` on HTTP 400; code fences tolerated.
+- PII gate on the serialized body (system, messages, tool schema), before the budget reservation. Text
+  only: non-string content, `data:...;base64,`, 2,000+ character base64 runs and any image/document/file
+  block in system or messages are refused. The document is wrapped in `<document>` tags it cannot close.
+- Budget: worst case = (body characters / 3) input tokens + `max_tokens`, reserved atomically; settled
+  from `usage` (cache tokens count as input). A failed call that may have been billed (5xx other than
+  529, timeout, reset, or no usage reported) is charged its worst case. Sonnet refused once spent >=
+  1500 or when the worst case would cross 1500; everything refused once spent >= 1850 or the worst case
+  would cross it. `max_tokens` capped at 2000 (local 4000).
+- Retries: 429/529 and connection refused before sending get one retry after 3-5 s, never when
+  `x-should-retry: false`; nothing else is retried. One semaphore of 4 shared by cloud and local calls
+  (the relay counts both). Relay clients use `trust_env=False`; the Gemini client honours proxy variables.
+- Logged per call: model, status, tokens, units, latency; never content or keys.
+- Tests use `httpx.MockTransport` and an in-process `eval/fake_relay.py` server (no leaks, no refusals).
