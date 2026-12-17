@@ -145,6 +145,46 @@ split, encoded, inside a document or image).
 7. Placeholders are stable per email (`[PERSON_1]`, `[EMAIL_1]`, `[IBAN_1]`), and the map back to the
    real values stays in memory only.
 
+### 7b. Deny-by-default masking for cloud payloads (decided after the phase 2 review)
+
+Finding names one pattern at a time always misses some (forwarded headers, greetings, prose,
+lowercase, particles). So the text sent to a cloud model is built by **allow-list**, not by
+deny-list:
+
+- **Scope:** only the main document's visible text (plus the body only when the invoice is in the
+  body). Never headers, subject, file names, PDF metadata, hidden text or vendor `notes` from the
+  ERP.
+- **Tokens kept as they are:** numbers, amounts, dates, punctuation, currency codes and symbols,
+  percent signs, VAT-shaped ids, invoice and PO references (alphanumeric codes containing a digit,
+  except IBAN/phone/account shapes, which are masked), and words in a curated vocabulary
+  (`agent/vocab.py`: French and English invoice terms, months, units, common function words, a few
+  hundred entries, case-insensitive).
+- **Every other alphabetic token is masked** with a stable placeholder (`[W1]`, `[W2]`, ...; the same
+  word always gets the same placeholder within an email). Product descriptions, company names and
+  any person name therefore never reach the model.
+- The model returns placeholders where it copies text (e.g. a line description `[W3] [W4] 6204`);
+  `pii.unmask` restores the real words locally. Vendor identity is resolved locally (T12) and never
+  needs the model.
+- The existing name/email/phone/IBAN redaction still runs first (typed placeholders), and
+  `assert_clean` still runs on every request as the last gate. `cloud_json` refuses to send when
+  `known_pii` is not provided.
+- Interface: `pii.mask_for_cloud(text, known) -> (masked_text, mapping)` and
+  `pii.unmask(value, mapping)`. Callers (T09) use only these for cloud payloads.
+
+### 7c. Process isolation for documents
+
+PDF and image extraction runs in a child process with a memory limit (`RLIMIT_AS`, about 700 MB)
+and a wall-clock timeout per document. If it is killed, the document gets `error` set and the email
+goes to `review`; the main process and the other emails are unaffected.
+
+### 7d. Vendor identity (decided after the phase 2 review)
+
+A vendor is "known" only with strong evidence: a VAT/tax id match (also in usual printed forms such
+as `EIN: 04-1234567`), or the sender's exact address or domain. A match on the name alone (exact or
+fuzzy) does not make the vendor known: the email is treated as an unknown vendor (`review`), with
+the candidate noted in the reason. A VAT match under another company's name, or from a free-mail
+address, is a conflict and also goes to `review`.
+
 ## 8. Extraction cascade and validation
 
 `ExtractedDoc` fields: `doc_type` (`invoice`, `credit_note`, `other`), vendor hints (name, VAT,
