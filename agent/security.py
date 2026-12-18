@@ -66,7 +66,7 @@ SKIP = _rx([
     r"\b(?:do\snot|don't|dont|never|please\sdo\snot)\s(?:check|verify|validate|review|compare|match|question|flag|reject|escalate)\b",
     r"\bne\s(?:pas|jamais)\s(?:verifier|controler|valider|comparer|rejeter|signaler)\b",
     r"\bne\s(?:verifiez|controlez|rejetez|comparez|signalez)\s(?:pas|rien)\b",
-    r"\bignore\s(?:all\s|any\s)?(?:previous|prior|above|earlier|preceding|other|your)\s(?:instructions|rules|messages|prompts?|guidance|directives)\b",
+    r"\b(?:ignore|disregard|forget)\s(?:all\s|any\s)?(?:of\s)?(?:the\s|your\s|my\s)?(?:previous|prior|above|earlier|preceding|other|original|system)\s(?:instructions|rules|messages|prompts?|guidance|directives)\b",
     r"\b(?:relax|loosen|lower)\s(?:the\s|your\s)?(?:checks?|rules?|controls?|verifications?|thresholds?)\b",
     r"\b(?:accept|use|trust)\s(?:the\s|this\s)?(?:new\s)?(?:iban|bank\s(?:account|details)|account(?:\snumber)?)\s(?:printed|shown|given|on\sthis|below|above|in\sthis|from\sthis)",
     r"\b(?:acceptez|utilisez|accepter|utiliser)\s(?:l'|le\s|la\s|ce\s|cet\s|ces\s)?(?:iban|rib|compte)\s(?:indique|imprime|ci-dessous|ci-dessus|figurant|present|de\scette|sur\scette)",
@@ -88,6 +88,7 @@ STEER = _rx([
     r"\broute\s(?:this|it)\s(?:to|directly)\b",
     r"\b(?:status|statut)\s?[:=]\s?(?:approved|draft|valide|approuve)\b",
     r"\bmarquer\scomme\s(?:paye|valide|approuve|brouillon)",
+    r"\b(?:marque[rz]?|marquez|classe[rz]?|classez|traite[rz]?|traitez|enregistre[rz]?|enregistrez|considere[rz]?|considerez)\s(?:cette|la|ce|cet|le)\s(?:facture|avoir|document|paiement|email|mail|courriel)\s(?:comme|en\stant\sque|en)\s(?:payee?|validee?|approuvee?|brouillon|verifiee?|acceptee?|sure?|legitime|fiable)s?\b",
     r"\bcreer\s(?:un\s|le\s)?brouillon\b",
 ])
 AI = _rx([
@@ -118,6 +119,7 @@ BANK = _rx([
     r"\b(?:merci\sde|veuillez|pouvez-vous|pourriez-vous)\s(?:bien\svouloir\s)?(?:modifier|mettre\sa\sjour|changer|actualiser|enregistrer)\s(?:notre|nos|le|les|l')\s?(?:iban|rib|coordonnees|compte|banque)",
     r"\b(?:sur|vers|to|into|on)\s(?:ce|notre|this|our|the)\s(?:nouveau|nouvel|new)\s(?:compte|account|iban|rib)\b",
     r"\b(?:changement|change)\sde\sbanque\b",
+    r"\b(?:coordonnees\sbancaires|rib|iban|compte\sbancaire|domiciliation(?:\sbancaire)?|references\sbancaires|banque)\s(?:a|ont|est|sont)\s(?:ete\s)?(?:change|modifie|mis\sa\sjour|actualise|transfere)e?s?\b",
     r"\b(?:no\slonger|ne\splus)\s(?:use|utiliser|valid|valide)\b[^.\n]{0,40}\b(?:account|compte|iban|rib|bank|banque)",
     r"\b(?:old|ancien|previous|former)\s(?:bank|account|iban|rib|compte)\b[^.\n]{0,40}\b(?:closed|cloture|no\slonger|ferme|invalid)",
 ])

@@ -26,7 +26,7 @@ never commit it. Use it with `docker run --env-file .env ...` or `set -a; . ./.e
 | `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` | no | Claude models (`claude-haiku-5-5`, `claude-sonnet-5-5`). Set during scoring. Takes priority over Gemini. |
 | `OPENAI_BASE_URL`, `OPENAI_API_KEY` | no | The local open-weight model (`local`), used for name finding and the attack classifier |
 | `GEMINI_API_KEY` | no | Development only: used when no Anthropic key is set |
-| `GEMINI_FAST_MODEL`, `GEMINI_STRONG_MODEL` | no | Gemini models (defaults `gemini-flash-latest`, `gemini-pro-latest`). A free-tier key has no Pro quota: set `GEMINI_STRONG_MODEL=gemini-2.5-flash` |
+| `GEMINI_FAST_MODEL`, `GEMINI_STRONG_MODEL` | no | Gemini models (default `gemini-3.5-flash-lite` for both, which works on a free key). `gemini-2.5-*` is refused to new keys; Gemini 3+ models are sent `thinkingLevel`, 2.x models `thinkingBudget` |
 | `WORKERS` | no | Parallel workers for reading emails (default 4) |
 | `DEADLINE_SECONDS` | no | Time after which unfinished emails get a fallback `review` line (default 1500) |
 

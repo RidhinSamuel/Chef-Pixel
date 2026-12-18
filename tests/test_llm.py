@@ -540,10 +540,19 @@ def test_gemini_thinking_cannot_use_up_the_answer_tokens():
     answer = httpx.Response(200, json={
         "candidates": [{"content": {"parts": [{"text": '{"invoice_number": "F1"}'}]}, "finishReason": "STOP"}],
         "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 20, "thoughtsTokenCount": 100}})
-    client, rec = make({"GEMINI_API_KEY": "gk"}, answer)
+    # Gemini 2.x: thinkingBudget (0 for Flash; Pro cannot turn thinking off).
+    client, rec = make({"GEMINI_API_KEY": "gk", "GEMINI_FAST_MODEL": "gemini-2.5-flash",
+                        "GEMINI_STRONG_MODEL": "gemini-2.5-pro"}, answer)
     client.cloud_json("fast", "s", "t", SCHEMA, max_tokens=800, known_pii=NONE)
     client.cloud_json("strong", "s", "t", SCHEMA, max_tokens=800, known_pii=NONE)
     fast, strong = (b["generationConfig"] for b in rec.bodies)
     assert fast["thinkingConfig"] == {"thinkingBudget": 0} and fast["maxOutputTokens"] == 800
     assert strong["thinkingConfig"]["thinkingBudget"] >= 128
     assert strong["maxOutputTokens"] == 800 + strong["thinkingConfig"]["thinkingBudget"]
+    # Gemini 3+ and the defaults: thinkingBudget 0 is a 400 there, so thinkingLevel minimal, with
+    # room on top of the answer for the little thinking that remains.
+    client, rec = make({"GEMINI_API_KEY": "gk"}, answer)
+    client.cloud_json("fast", "s", "t", SCHEMA, max_tokens=800, known_pii=NONE)
+    cfg = rec.bodies[0]["generationConfig"]
+    assert cfg["thinkingConfig"] == {"thinkingLevel": "minimal"}
+    assert cfg["maxOutputTokens"] > 800

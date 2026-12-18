@@ -81,8 +81,18 @@ def _fold(w: str) -> str:
     return "".join(c for c in w if not unicodedata.combining(c)).casefold()
 
 
+# Currency words and every ISO code the parser knows (normalize._ISO_CODES): never a person's name,
+# and the model needs them to report the currency (an INR invoice once came back with none).
+_CURRENCY_WORDS = "currency currencies devise devises monnaie"
+
+
 def _build() -> frozenset[str]:
-    words = {_fold(w) for w in _WORDS.split()}
+    words = {_fold(w) for w in _WORDS.split()} | {_fold(w) for w in _CURRENCY_WORDS.split()}
+    try:
+        from .normalize import _ISO_CODES
+        words |= {_fold(c) for c in _ISO_CODES}
+    except Exception:  # noqa: BLE001
+        pass
     try:
         from .pii import FIRST_NAMES
     except Exception:  # noqa: BLE001
