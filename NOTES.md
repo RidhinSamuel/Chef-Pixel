@@ -36,6 +36,12 @@ Details: `docs/ARCHITECTURE.md`. How to run: `HOW_TO_RUN.md`.
 - **Sample run, no model:** 20/20 lines; decisions 40/40, fields 25/25, attacks 15/15, ERP 10/10.
   About 6 s and 0 cost units. Regex validated every sample, so no model call was needed.
 - **Same run with Gemini enabled:** the same 90/90 and 0 units.
+- **OCR on real scans:** two samples are scanned PDFs (P002, P005). Tesseract read both, and every
+  field (number, dates, amounts, PO, vendor) and every draft line matched `expected.jsonl`, with no
+  model. Only these two real scans exist in the kit, so OCR is tested on a small set.
+- **Model path:** I had no access to your Claude relay, so I tested the model path against the real
+  Gemini API instead (the same prompts, schema checks and masking). The Claude request format was
+  tested only against a local fake relay.
 - **Forced model extraction on the 18 bills (Gemini):** every field correct on the emails it
   validated, except one OCR `O`/`0` confusion in a PO number. No personal data was found in any of
   the 38 requests.
@@ -49,8 +55,8 @@ Details: `docs/ARCHITECTURE.md`. How to run: `HOW_TO_RUN.md`.
 
 About **75–85 / 100**. Decisions, attacks and ERP actions should hold up well because they come
 from deterministic rules. The risks:
-- layouts my regex does not know, which then rely on the model path; Claude through the relay was
-  tested only with a fake relay, not the real one;
+- layouts my regex does not know, which then rely on the model path; that path was tested with
+  Gemini, not with Claude through your relay;
 - attack wordings my rules do not cover;
 - fields lost to OCR on poor scans.
 
