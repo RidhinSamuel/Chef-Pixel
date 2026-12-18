@@ -111,7 +111,8 @@ def _resolve_rates(doc: "ExtractedDoc", caller_rate: object = None) -> tuple[Dec
     """The rate to use for lines that carry none, or an error message.
 
     Only a rate printed on the document (``doc.tax_rate`` or the single rate other lines carry)
-    or given by the caller is used; a rate is never guessed from the printed tax."""
+    or given by the caller is used here. When none is printed, ``infer_rate`` (called by validation)
+    may set ``doc.tax_rate`` to the single known rate that reproduces the printed tax exactly."""
     line_rates = {_dec(l.tax_rate) for l in doc.lines if l.tax_rate is not None}
     missing = any(l.tax_rate is None for l in doc.lines)
     if not missing:
@@ -128,6 +129,38 @@ def _resolve_rates(doc: "ExtractedDoc", caller_rate: object = None) -> tuple[Dec
     if len(line_rates) > 1:
         return None, "mixed tax rates but some lines carry no rate"
     return None, "no tax rate printed"
+
+
+# VAT rates in use (France first: 20, 10, 5.5, 2.1; then other EU and common rates). A rate is only
+# ever inferred from this closed list, never computed freely from tax / untaxed.
+KNOWN_RATES = tuple(Decimal(r) for r in (
+    "20", "10", "5.5", "2.1", "0", "21", "19", "18", "16", "15", "12", "8", "7", "6", "5", "25", "22",
+    "23", "24", "17", "13", "14", "9", "4", "3", "27", "8.1", "2.6", "3.8", "8.5", "13.5", "9.5"))
+
+
+def infer_rate(doc: "ExtractedDoc") -> Decimal | None:
+    """The one known VAT rate that reproduces the document when no rate is printed, else None.
+
+    Only for a document whose lines carry no rate and which prints no rate of its own, but prints
+    its tax and total. A candidate rate is kept when, with the ERP's per-line method, it gives
+    exactly the printed tax (and the printed untaxed and total, when printed). The result is used
+    only if exactly one candidate fits: when several fit (tiny amounts) or none does, None, and the
+    document stays unvalidated (review).
+    """
+    try:
+        if not doc.lines or doc.total is None or doc.tax is None or doc.tax_rate is not None:
+            return None
+        if any(l.tax_rate is not None for l in doc.lines):
+            return None
+        sign = doc.doc_type == "credit_note"
+        fits = []
+        for r in KNOWN_RATES:
+            untaxed, tax, total = compute_totals(doc.lines, r)
+            if _eq(doc.tax, tax, sign) and _eq(doc.untaxed, untaxed, sign) and _eq(doc.total, total, sign):
+                fits.append(r)
+        return fits[0] if len(fits) == 1 else None
+    except (TypeError, ValueError, InvalidOperation, ArithmeticError):
+        return None
 
 
 def totals_ok(doc: "ExtractedDoc", rate: object = None) -> tuple[bool, str]:

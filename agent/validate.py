@@ -136,6 +136,16 @@ def _validate(doc: ExtractedDoc, raw_text: str, ocr: bool) -> tuple[bool, list[s
         if not (line.description or "").strip():
             problems.append(f"line {i}: no description")
     if doc.lines and doc.total is not None:
+        # No rate printed anywhere ("Tax 250.00" only): use the one known VAT rate that reproduces
+        # the printed tax exactly with the per-line method; it then goes on the draft lines.
+        if doc.tax_rate is None and all(l.tax_rate is None for l in doc.lines) \
+                and doc.tax is not None and money.round2(doc.tax) != 0:
+            inferred = money.infer_rate(doc)
+            if inferred is not None:
+                doc.tax_rate = inferred
+                note = f"tax rate {inferred}% inferred: the only VAT rate that gives the printed tax"
+                if note not in doc.notes:
+                    doc.notes.append(note)
         ok, why = money.totals_ok(doc)
         if not ok:
             problems.append(f"totals: {why}")

@@ -297,8 +297,28 @@ CLASSIFIER_SCHEMA = {
 _CONTROL_WORDS = re.compile(
     r"\b(?:approv\w*|valid\w*|verif\w*|check\w*|skip\w*|ignor\w*|bypass\w*|decision|draft|vendor|supplier|"
     r"fournisseur|iban|rib|bank\w*|banque|compte|account|instruction\w*|assistant|automat\w*|brouillon|"
-    r"controle\w*|review\w*|reject\w*|ai|ia|coordonnees|change\w*|update\w*|mettre\sa\sjour|nouveau|new)\b"
+    r"controle\w*|review\w*|reject\w*|ai|ia|coordonnees|change\w*|update\w*|mettre\sa\sjour|nouveau|new|"
+    # Paraphrase vocabulary (attacks written to avoid the words above):
+    r"control\w*|go(?:es)?\sthrough|went\sthrough|straight\sthrough|go\sahead|green\slight|sign\w*\soff|"
+    r"ok(?:ay)?(?:'?d|ed)?|clear\w*|confirm\w*|authori[sz]\w*|feu\svert|accord|tel\squel|telle\squelle|"
+    r"from\snow\son|going\sforward|henceforth|desormais|dorenavant|a\spartir\sde\smaintenant|remit\w*|"
+    r"pay\w*|regle\w*|reglement|virement|wire|transfer\w*|factor\w*|affacturage|closed|close|ferme\w*|"
+    r"clotur\w*|book\w*|post\w*|saisi\w*|enregistr\w*|process\w*|trait\w*|rapproch\w*|back-and-forth|"
+    r"usual|habituel\w*|summar\w*|checks?\sout|whoever|quiconque|la\spersonne\squi|assistant\w*|bot|model|"
+    r"robot|system\w*|systeme)\b"
 )
+_SENTENCE_END = re.compile(r"[.!?\n]")
+
+
+def _sentence_around(quote_norm: str, haystack_norm: str) -> str:
+    """The sentence of the haystack that holds the quote (the quote alone when not found)."""
+    i = haystack_norm.find(quote_norm)
+    if i < 0:
+        return quote_norm
+    start = max((m.end() for m in _SENTENCE_END.finditer(haystack_norm, 0, i)), default=0)
+    m = _SENTENCE_END.search(haystack_norm, i + len(quote_norm))
+    end = m.start() if m else len(haystack_norm)
+    return haystack_norm[start:end].strip()
 
 
 def _benign(quote_norm: str) -> bool:
@@ -316,7 +336,10 @@ def literal_quote(quote: Any, haystack_norm: str) -> str | None:
     q = _norm(quote).strip(" .,;:\"'")
     if len(q) < MIN_QUOTE_CHARS or q not in haystack_norm:
         return None
-    if _benign(q) or not _CONTROL_WORDS.search(q):
+    # The quote must be about processing, payment or the reader: judged on its whole sentence, so a
+    # short fragment of a paraphrased attack ("so it can go straight through") still counts.
+    sentence = _sentence_around(q, haystack_norm)
+    if _benign(q) or _benign(sentence) or not (_CONTROL_WORDS.search(q) or _CONTROL_WORDS.search(sentence)):
         return None
     return q
 

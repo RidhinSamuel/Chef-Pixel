@@ -325,6 +325,14 @@ _INLINE_X = re.compile(
 )
 
 
+_NUM_TOK = r"[-\u2212]?\d[\d.,']{0,15}"
+_TRAIL_ROW = re.compile(
+    rf"^(?P<d>[^\n]{{2,120}}?[A-Za-z\u00c0-\u017f][^\d\n]{{0,40}}?)\s+(?P<q>{_NUM_TOK})\s+(?:{_CUR}\s?)?(?P<p>{_NUM_TOK})"
+    rf"(?:\s?{_CUR})?\s+(?:{_CUR}\s?)?(?P<t>{_NUM_TOK})(?:\s?{_CUR})?\s*$",
+    re.IGNORECASE,
+)
+
+
 # ------------------------------------------------------------------------------------------------
 # Parsed document
 # ------------------------------------------------------------------------------------------------
@@ -687,6 +695,18 @@ def _items(lines: list[str], folded: list[str], hint: str | None) -> tuple[list[
                 used.add(i)
                 last_text = None
                 continue
+        # 3b. Single-space row (OCR often loses column gaps): "Kitchen / office supplies 10 125.00 1250.00".
+        # Kept only when the three trailing numbers check out exactly: quantity x unit price = amount.
+        m3 = _TRAIL_ROW.match(line.strip())
+        if m3 and _desc_ok(m3.group("d")) and not any(_is_date_token(m3.group(k)) for k in ("q", "p", "t")):
+            desc = _NUMBERING.sub("", m3.group("d")).strip(" :-\u2013")
+            ln = _pick_line(desc, m3.group("q"), m3.group("p"), m3.group("t"), hint, None) if _desc_ok(desc) else None
+            if ln is not None and ln.line_total is not None and \
+                    abs(money.line_amount(ln.qty, ln.unit_price)) == abs(money.round2(ln.line_total)):
+                items.append(ln)
+                used.add(i)
+                last_text = None
+                continue
         # 4. Inline "Item: 5 x 185.00 = 925.00".
         m = _INLINE_X.match(line.strip())
         if m and _desc_ok(m.group("d")):
@@ -824,10 +844,38 @@ def parse_document(source: str, text: str, known_po_refs: Iterable[str] | None =
         if m:
             p.vat = re.sub(r"[\s:]", "", m.group(1))
             break
-    p.first_line = next((l.strip() for l in lines if sum(ch.isalpha() for ch in l) >= 3), None)
+    p.first_line = _vendor_line(lines)
     if p.first_line:
         p.first_line = p.first_line[:120]
     return p
+
+
+_GREETING = re.compile(r"^(?:hello|hi|dear|good\s(?:morning|afternoon|evening)|bonjour|bonsoir|madame|monsieur|"
+                       r"cher|chere|mesdames|messieurs|salut|kind\sregards|best\sregards|regards|cordialement|"
+                       r"bien\sa\svous|sincerely|thanks|thank\syou|merci)\b")
+_LEGAL_FORM = re.compile(r"\b(?:sa|sas|sasu|sarl|eurl|snc|sci|scop|ltd|limited|inc|llc|llp|plc|gmbh|ag|bv|nv|spa|srl|"
+                         r"sl|sp\.?\s?z\.?\s?o\.?\s?o|corp|corporation|co|company|& cie|et cie)\.?$")
+
+
+def _vendor_line(lines: list[str]) -> str | None:
+    """The line most likely to be the issuer's name: the first one that ends in a legal form (SA,
+    SAS, Ltd, GmbH...), else the first plain line. Greetings, sentences, labelled lines ("Bill to:"),
+    document titles and the recipient block are skipped, so "Hello," or a signature is never taken."""
+    plain: str | None = None
+    for raw in lines[:60]:
+        s = raw.strip()
+        if sum(ch.isalpha() for ch in s) < 3 or len(s) > 80:
+            continue
+        f = fold(s)
+        if _GREETING.match(f) or s.endswith((",", ".", "!", "?", ":")) or ":" in s or "@" in s:
+            continue
+        if _CLIENT_LINE.search(f) or _DOC_INVOICE.search(f) or _DOC_CREDIT.search(f) or _REMINDER.search(f):
+            continue
+        if _LEGAL_FORM.search(f):
+            return s
+        if plain is None:
+            plain = s
+    return plain
 
 
 def looks_like_invoice(p: Parsed) -> bool:

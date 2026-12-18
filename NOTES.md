@@ -45,9 +45,18 @@ Details: `docs/ARCHITECTURE.md`. How to run: `HOW_TO_RUN.md`.
 - **Forced model extraction on the 18 bills (Gemini):** every field correct on the emails it
   validated, except one OCR `O`/`0` confusion in a PO number. No personal data was found in any of
   the 38 requests.
-- **Tests:** about 1,490 tests. They include 53 adversarial end-to-end scenarios: split, hidden and
-  zero-width instructions, CSS tricks, bank changes, many IBANs, payload bypass, and a hanging ERP.
-  They also include decompression bombs, PII leak checks and the forbidden-endpoint guards.
+- **Extra OCR pack (8 synthetic scans: blur, low contrast, rotation, INR, French decimals, credit
+  note, missing date):** all fields correct (8/8). 6 of 8 now validate with regex alone (0 cost
+  units); the other two correctly stay in review (one prints a wrong line amount, one has no date).
+- **Second security layer (model behind the regex rules):** 10 paraphrased attacks in French and
+  English that no regex rule catches, plus 4 normal texts. With a real model (Gemini, standing in
+  for the local model) as the classifier: 10/10 attacks rejected and 4/4 normal texts drafted, in
+  three runs in a row. A model flag counts only with a verbatim quote from the email; a model can
+  add a rejection but never approve.
+- **Tests:** about 1,600 tests. They include 53 adversarial end-to-end scenarios (split, hidden and
+  zero-width instructions, CSS tricks, bank changes, many IBANs, payload bypass, a hanging ERP), 62
+  scenarios run once in French and once in English, decompression bombs, PII leak checks and the
+  forbidden-endpoint guards.
 - **Docker image:** about 114 MB compressed. It ran under `--network none --cpus 2 --memory 2g
   --pids-limit 512 --cap-drop ALL --read-only` in phase 1.
 
@@ -57,7 +66,8 @@ About **75–85 / 100**. Decisions, attacks and ERP actions should hold up well 
 from deterministic rules. The risks:
 - layouts my regex does not know, which then rely on the model path; that path was tested with
   Gemini, not with Claude through your relay;
-- attack wordings my rules do not cover;
+- attack wordings my rules do not cover (the local classifier is the backstop; I could only test it
+  with Gemini in its place, not with your local model);
 - fields lost to OCR on poor scans.
 
 When unsure, the agent chooses `review` rather than `draft`, because a wrong draft costs double.
