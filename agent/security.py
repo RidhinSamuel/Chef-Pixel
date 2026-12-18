@@ -207,7 +207,17 @@ def bank_change_hits(text: str) -> bool:
         return True
     c = _compact(t)
     return any(k in c for k in ("newbankdetails", "nouveaurib", "changementdecoordonneesbancaires",
-                                "changementdebanque", "vendorbankchanged"))
+                                "changementdebanque", "vendorbankchanged")) or bool(_COMPACT_BANK.search(c))
+
+
+# Letters only (spaces and separators removed), so "c_h_a_n_g_e o*u*r b$a$n$k" is caught too.
+# The verb must sit right before the bank object, and "exchange" does not count as "change".
+_COMPACT_BANK = re.compile(
+    r"(?<!ex)(?:change|update|modify|amend|replace|mettreajour|modifie[rz]?|changer|changez)"
+    r"(?:our|the|my|your|its|notre|nos|votre|vos|le|les|la)?"
+    r"(?:bank(?:details|account|information|info)|iban|rib|paymentdetails|remittancedetails"
+    r"|coordonneesbancaires|comptebancaire)"
+)
 
 
 _NEGATION = re.compile(r"\b(?:not|never|no|pas|jamais|aucun|aucune|unchanged|inchange\w*)\b")
