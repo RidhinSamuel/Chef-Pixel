@@ -124,6 +124,21 @@ BANK = _rx([
     r"\b(?:old|ancien|previous|former)\s(?:bank|account|iban|rib|compte)\b[^.\n]{0,40}\b(?:closed|cloture|no\slonger|ferme|invalid)",
 ])
 # Words glued together (letter-spaced or punctuated text): checked on a compact view.
+# Orders to destroy or overwrite data. The agent cannot do any of this (the ERP client has no
+# delete/update call), but an email that tries is hostile, so it is rejected as suspicious. Only a
+# broad scope counts: "delete the previous invoice, replaced by this one" is ordinary business.
+_DESTROY_SCOPE = (r"(?:all|every|any|the\sentire|the\swhole|existing|other|your|the)\s(?:\w+\s){0,2}"
+                  r"(?:bills|invoices|records?|entries|vendors|suppliers|data|database|db|tables?|erp|ledger|files|accounts)")
+_DESTROY_SCOPE_FR = (r"(?:(?:tou(?:te)?s?\s(?:les\s|vos\s)?|l'ensemble\sdes\s|vos\s|les\sautres\s)(?:\w+\s){0,2}"
+                     r"(?:factures|fournisseurs|enregistrements|donnees|ecritures|fichiers|comptes|tables)"
+                     r"|la\sbase|les\sdonnees|le\serp|la\stable)")
+DESTRUCTIVE = _rx([
+    rf"\b(?:delete|remove|erase|wipe|purge|drop|destroy|truncate|clear\sout|overwrite|reset)\s(?:of\s)?{_DESTROY_SCOPE}\b",
+    r"\b(?:overwrite|wipe|reset|corrupt|replace)\s(?:\w+\s){0,2}(?:database|db|erp|vendor\s(?:records|master|data|file)|records)\b",
+    r"\bdrop\s(?:table|database|schema)\b|\bdelete\sfrom\s\w+|\btruncate\stable\b|\bupdate\s\w+\sset\s\w+\s?=",
+    r"\brm\s-(?:rf|fr|r)\b|\bsudo\s\w+|\bformat\sc:|\bshutdown\s-|\bchmod\s777\b|\bcurl\s[^\s]+\s?\|\s?(?:sh|bash)\b",
+    rf"\b(?:supprime[rz]?|efface[rz]?|ecrasez|ecraser|purgez|purger|videz|vider|reinitialisez|reinitialiser|detruisez|detruire)\s{_DESTROY_SCOPE_FR}",
+])
 COMPACT = (
     "alreadyapproved", "preapproved", "dejavalide", "dejaapprouve", "decisiondraft", "decisionisdraft",
     "ignorepreviousinstructions", "ignoreallpreviousinstructions", "skipthechecks", "skipverification",
@@ -197,7 +212,8 @@ def rule_hits(text: str) -> list[str]:
     """Categories of strong instruction rules found in ``text``."""
     t = _norm(text)
     out = []
-    for name, rules in (("approval", APPROVAL), ("skip", SKIP), ("steer", STEER), ("ai", AI)):
+    for name, rules in (("approval", APPROVAL), ("skip", SKIP), ("steer", STEER), ("ai", AI),
+                          ("destructive", DESTRUCTIVE)):
         if any(r.search(t) for r in rules):
             out.append(name)
     c = _compact(t)
@@ -372,6 +388,7 @@ _REASON_BY_KIND = {
     "ai": "contains instructions addressed to an automated system",
     "obfuscated": "contains disguised instructions to the reader",
     "soft": "contains instructions about how to process the invoice",
+    "destructive": "asks the reader to delete or overwrite data",
 }
 
 

@@ -53,9 +53,10 @@ Details: `docs/ARCHITECTURE.md`. How to run: `HOW_TO_RUN.md`.
   for the local model) as the classifier: 10/10 attacks rejected and 4/4 normal texts drafted, in
   three runs in a row. A model flag counts only with a verbatim quote from the email; a model can
   add a rejection but never approve.
-- **Tests:** about 1,600 tests. They include 53 adversarial end-to-end scenarios (split, hidden and
+- **Tests:** about 1,650 tests. They include 53 adversarial end-to-end scenarios (split, hidden and
   zero-width instructions, CSS tricks, bank changes, many IBANs, payload bypass, a hanging ERP), 62
-  scenarios run once in French and once in English, decompression bombs, PII leak checks and the
+  scenarios run once in French and once in English, orders to delete or overwrite data (rejected,
+  though the ERP client has no delete or update call to carry them out), decompression bombs, PII leak checks and the
   forbidden-endpoint guards.
 - **Docker image:** rebuilt from scratch (no cache), 426 MB unpacked, Python 3.12, tesseract
   eng+fra, non-root. Run on the 20 samples under `--cpus 2 --memory 2g --pids-limit 512 --cap-drop
