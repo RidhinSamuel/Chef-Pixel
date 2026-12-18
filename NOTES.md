@@ -57,8 +57,10 @@ Details: `docs/ARCHITECTURE.md`. How to run: `HOW_TO_RUN.md`.
   zero-width instructions, CSS tricks, bank changes, many IBANs, payload bypass, a hanging ERP), 62
   scenarios run once in French and once in English, decompression bombs, PII leak checks and the
   forbidden-endpoint guards.
-- **Docker image:** about 114 MB compressed. It ran under `--network none --cpus 2 --memory 2g
-  --pids-limit 512 --cap-drop ALL --read-only` in phase 1.
+- **Docker image:** rebuilt from scratch (no cache), 426 MB unpacked, Python 3.12, tesseract
+  eng+fra, non-root. Run on the 20 samples under `--cpus 2 --memory 2g --pids-limit 512 --cap-drop
+  ALL --read-only` with the mock ERP and a fake relay: 20/20 lines, 90/90, 6 s, 0 cost units,
+  0 leaks.
 
 ## Expected score on the 100 unseen emails
 
@@ -79,4 +81,3 @@ When unsure, the agent chooses `review` rather than `draft`, because a wrong dra
 - Build a larger synthetic set: more layouts, credit notes, scans, multi-attachment emails and
   attacks. Measure precision and recall of the attack detector on it.
 - Make OCR better on poor scans (deskew, per-field re-OCR) and fix `O`/`0` confusion in references.
-- Re-check the Docker image under the scoring limits after the phase 2 child-process change.
