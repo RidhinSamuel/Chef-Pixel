@@ -3,8 +3,8 @@
 ## Tools I used to build this
 
 - **Claude Code (Anthropic)** was my coding assistant for the whole project. I used it to:
-  - discuss and choose the architecture (pipeline rather than an autonomous agent, regex first,
-    model as fallback);
+  - discuss and choose the architecture (a workflow agent whose code controls each step, rather than a
+    free tool-calling loop; regex first, model as fallback);
   - write the plan and tickets in `docs/`;
   - write the code in `agent/` with developer agents, and review and test it with separate tester
     agents that checked it against `POLICY.md`, the guide and the architecture (results in

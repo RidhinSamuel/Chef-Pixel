@@ -2,9 +2,12 @@
 
 ## Design
 
-A plain Python pipeline, not an autonomous tool-calling agent. Code calls the ERP and makes every
-decision; a model only reads text and returns fields. This means an email cannot steer the agent
-into a forbidden ERP call, because the model never holds a tool that could make one.
+The agent is a **workflow agent**: it reads each email, uses LLMs where rules are not enough,
+decides by `POLICY.md`, and acts in the ERP, all without a human. Its steps run in a fixed order
+that the code controls. The LLM reads text and returns fields; it is never handed ERP tools.
+I chose this over a free tool-calling loop because the inputs are hostile: an email cannot talk the
+agent into a forbidden ERP call when the model holds no tool that could make one. The behaviour is
+also predictable, cheap in cost units, and testable.
 
 - **Phase A, in parallel (4 threads):** parse the `.eml`, extract text (text layer first, OCR with
   tesseract only for scans), read fields with regex and table rules, resolve the vendor, run the
