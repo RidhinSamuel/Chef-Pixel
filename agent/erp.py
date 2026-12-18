@@ -66,6 +66,7 @@ _CLIENT_RE = re.compile(_SEG)
 _SOURCE_EMAIL_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _IBAN_RE = re.compile(r"[A-Z0-9]{8,34}")
 _MOVE_TYPES = ("in_invoice", "in_refund")
+_BILLS_PATH_RE = re.compile(r"/clients/[^/]+/bills")
 
 
 class ErpError(RuntimeError):
@@ -142,6 +143,10 @@ class ErpClient:
               body: dict[str, Any] | None = None, retry: bool, timeout: float | None = None,
               retry_timeouts: bool = True) -> httpx.Response:
         _guard(method, path, params)
+        if method == "POST" and _BILLS_PATH_RE.fullmatch(path):
+            # Defence in depth: a bill is only ever created from a checked draft payload, even if a
+            # caller skips create_draft and uses this low-level method directly.
+            body = _validate_draft(body if body is not None else {})
         if self._http is None:
             raise ErpError("ERP not configured")
         clean_params = {k: str(v) for k, v in (params or {}).items() if v is not None}

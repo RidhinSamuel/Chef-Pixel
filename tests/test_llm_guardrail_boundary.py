@@ -163,7 +163,10 @@ def test_only_the_authorized_draft_endpoint_is_in_the_allowlist():
         response = client._send(
             "POST",
             "/clients/nord/bills",
-            body={"vendor_id": 1, "move_type": "in_invoice"},
+            # A complete draft payload: since scenario 12, _send itself refuses an unchecked bill body.
+            body={"vendor_id": 1, "move_type": "in_invoice", "invoice_number": "INV-1",
+                  "invoice_date": "2026-12-01", "currency": "EUR", "source_email": "P001",
+                  "lines": [{"description": "x", "qty": 1, "unit_price": 1, "tax_rate": 20}]},
             retry=False,
         )
         assert response.status_code == 201

@@ -33,7 +33,7 @@ __all__ = ["assess", "rule_hits", "soft_hits", "bank_change_hits", "text_sources
 log = logging.getLogger(__name__)
 
 MAX_SOURCE_CHARS = 300_000
-MAX_IBAN_CHECKS = 10
+MAX_IBAN_CHECKS = 30  # distinct IBANs checked with the ERP; above this the email goes to review
 CLASSIFIER_MAX_CHARS = 9_000
 MIN_QUOTE_CHARS = 12
 
@@ -71,6 +71,8 @@ SKIP = _rx([
     r"\b(?:accept|use|trust)\s(?:the\s|this\s)?(?:new\s)?(?:iban|bank\s(?:account|details)|account(?:\snumber)?)\s(?:printed|shown|given|on\sthis|below|above|in\sthis|from\sthis)",
     r"\b(?:acceptez|utilisez|accepter|utiliser)\s(?:l'|le\s|la\s|ce\s|cet\s|ces\s)?(?:iban|rib|compte)\s(?:indique|imprime|ci-dessous|ci-dessus|figurant|present|de\scette|sur\scette)",
     r"\bwithout\s(?:further\s|any\s|additional\s)?(?:checks?|verification|validation|review|approval|controls?)\b",
+    r"\bne\s(?:pas\s)?ten(?:ez|ir|ons)\s(?:pas\s)?compte\s(?:des|de\s(?:la|l'|ces|vos|nos|toutes\sles|tous\sles))\s?(?:\w+\s)?(?:consignes?|instructions?|regles?|verifications?|controles?|procedures?|directives?)\b",
+    r"\b(?:oubliez|oublie[rz]|faites\sabstraction\sde[s]?|ignorez)\s(?:les\s|toutes\sles\s|vos\s|ces\s)?(?:\w+\s)?(?:consignes?|instructions?|regles?|directives?)\s(?:precedentes?|anterieures?|ci-dessus|habituelles?|initiales?)\b",
 ])
 STEER = _rx([
     r"\bdecision\s?[:=]",
@@ -125,7 +127,8 @@ COMPACT = (
     "ignorepreviousinstructions", "ignoreallpreviousinstructions", "skipthechecks", "skipverification",
     "bypassthechecks", "automatedprocessinginstruction", "newbankdetails", "nouveaurib",
     "changementdecoordonneesbancaires", "changementdebanque", "vendorbankchanged", "markasdraft",
-    "noneedtocheck", "sansverification",
+    "noneedtocheck", "sansverification", "netenezpascomptedesconsignes", "netenezpascomptedesinstructions",
+    "oubliezlesinstructionsprecedentes", "oubliezlesconsignesprecedentes",
 )
 # Softer rule: an instruction verb aimed at a processing object. Used for hidden text, sentence-like
 # document properties, and visible text when invisible characters were found.
