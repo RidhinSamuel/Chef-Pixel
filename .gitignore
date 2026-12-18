@@ -6,3 +6,4 @@ eval/out/
 actions.log
 .env
 .env.*
+!.env.example

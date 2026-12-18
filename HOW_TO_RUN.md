@@ -13,6 +13,11 @@ draft bill in the ERP. It writes the results to `OUTPUT_FILE` in the format of
 
 ## Configuration (environment variables)
 
+Start from the template: `cp .env.example .env`, then fill it in. It lists the 4 required
+variables and the optional keys. You need **no API key** to run: without one the agent uses regex
+only. Set at most one cloud key (Anthropic, or Gemini for development). `.env` is git-ignored;
+never commit it. Use it with `docker run --env-file .env ...` or `set -a; . ./.env; set +a`.
+
 | Variable | Required | Meaning |
 |---|---|---|
 | `INBOX_DIR` | yes | Folder with one subfolder per company holding `.eml` files |
