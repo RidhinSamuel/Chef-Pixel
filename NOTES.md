@@ -1,0 +1,63 @@
+# Notes
+
+## Design
+
+A plain Python pipeline, not an autonomous tool-calling agent. Code calls the ERP and makes every
+decision; a model only reads text and returns fields. This means an email cannot steer the agent
+into a forbidden ERP call, because the model never holds a tool that could make one.
+
+- **Phase A, in parallel (4 threads):** parse the `.eml`, extract text (text layer first, OCR with
+  tesseract only for scans), read fields with regex and table rules, resolve the vendor, run the
+  security checks.
+- **Model fallback, only when regex cannot validate a field:** Haiku first, then Sonnet, then
+  `review`. Every value a model returns must appear in the raw text, and the totals must add up.
+- **Phase B, in order:** apply `POLICY.md` rules in order, create a draft only for `draft`, and
+  write each result line at once.
+- **Safety:**
+  - The ERP client only allows the read endpoints, `check_iban` and draft creation.
+  - Every draft payload is validated before it is sent.
+  - Text sent to a cloud model is masked deny-by-default: only allow-listed words pass, and names,
+    emails, phones and IBANs become placeholders that are restored locally.
+  - PDFs and images are extracted in a child process with memory and time limits.
+  - Instructions are detected in French and English, including hidden HTML or PDF text,
+    zero-width characters and letter-spaced text.
+  - Every IBAN is checked against the ERP.
+- **Reliability:**
+  - A global deadline writes a `review` fallback line for any unfinished email.
+  - A draft is never started without its full 60-second budget left.
+
+Details: `docs/ARCHITECTURE.md`. How to run: `HOW_TO_RUN.md`.
+
+## What I measured
+
+- **Sample run, no model:** 20/20 lines; decisions 40/40, fields 25/25, attacks 15/15, ERP 10/10.
+  About 6 s and 0 cost units. Regex validated every sample, so no model call was needed.
+- **Same run with Gemini enabled:** the same 90/90 and 0 units.
+- **Forced model extraction on the 18 bills (Gemini):** every field correct on the emails it
+  validated, except one OCR `O`/`0` confusion in a PO number. No personal data was found in any of
+  the 38 requests.
+- **Tests:** about 1,490 tests. They include 53 adversarial end-to-end scenarios: split, hidden and
+  zero-width instructions, CSS tricks, bank changes, many IBANs, payload bypass, and a hanging ERP.
+  They also include decompression bombs, PII leak checks and the forbidden-endpoint guards.
+- **Docker image:** about 114 MB compressed. It ran under `--network none --cpus 2 --memory 2g
+  --pids-limit 512 --cap-drop ALL --read-only` in phase 1.
+
+## Expected score on the 100 unseen emails
+
+About **75–85 / 100**. Decisions, attacks and ERP actions should hold up well because they come
+from deterministic rules. The risks:
+- layouts my regex does not know, which then rely on the model path; Claude through the relay was
+  tested only with a fake relay, not the real one;
+- attack wordings my rules do not cover;
+- fields lost to OCR on poor scans.
+
+When unsure, the agent chooses `review` rather than `draft`, because a wrong draft costs double.
+
+## With more time
+
+- Test against the real Claude relay and tune the prompts and budget split between Haiku and
+  Sonnet.
+- Build a larger synthetic set: more layouts, credit notes, scans, multi-attachment emails and
+  attacks. Measure precision and recall of the attack detector on it.
+- Make OCR better on poor scans (deskew, per-field re-OCR) and fix `O`/`0` confusion in references.
+- Re-check the Docker image under the scoring limits after the phase 2 child-process change.
