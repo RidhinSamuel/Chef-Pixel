@@ -70,7 +70,9 @@ def draft_seconds_needed(erp: Any) -> float:
 
 def create_if_draft(client: str, email_id: str, decision: Decision, extracted: ExtractedDoc,
                     vendor: dict[str, Any] | None, erp: Any) -> int | None:
-    if decision is None or decision.decision != "draft":
+    # Only a real Decision object from policy.decide authorises a draft; a bare string (for example
+    # one copied from model output) or anything else is refused without raising.
+    if not isinstance(decision, Decision) or decision.decision != "draft":
         return None
     try:
         payload = build_payload(email_id, decision, extracted, vendor or {})

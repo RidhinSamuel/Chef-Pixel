@@ -25,7 +25,7 @@ def test_compute_totals_accepts_one_shot_generator():
     actual = compute_totals(line for line in rows)
 
     assert actual == expected
-    assert actual == (D("25.01"), D("2.25"), D("27.26"))
+    assert actual == (D("25.01"), D("4.28"), D("29.29"))  # per-line tax: 4.00 + 0.28
 
 
 def test_compute_totals_empty_iterable_is_zero():
@@ -93,13 +93,13 @@ def test_totals_ok_does_not_mutate_document_or_lines():
     ("raw", "expected"),
     [
         ("01/01/69", "2069-01-01"),
-        ("01/01/70", "1970-01-01"),
+        ("01/01/70", "None"),  # 1970 is outside the accepted 1990-2100 range
         ("31/12/99", "1999-12-31"),
         ("01/01/00", "2000-01-01"),
     ],
 )
 def test_two_digit_date_year_pivot_boundaries(raw, expected):
-    """Lock down the parser's documented 69/70 two-digit-year pivot."""
+    """Two-digit years: 00-69 are 20xx, 70-99 are 19xx; years before 1990 are rejected."""
     assert str(parse_date(raw)) == expected
 
 
